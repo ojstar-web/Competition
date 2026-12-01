@@ -647,11 +647,16 @@ def historical_inputs(root, old, contract, split, receipts):
 def verify_cpu_candidates(directory, receipt, released, baseline):
     oid = receipt['query']['query_id']
     names = [f'{kind}_{oid}.json' for kind in ('pool', 'raw', 'structures')]
+    logits = f'z_{oid}.npy'
+    auxiliary = [logits, 'claim.json', 'raw_sha.json', 'recovery.json']
     hashes = receipt.get('files')
-    require(isinstance(hashes, dict) and set(hashes) == set(names), 'invalid CPU per-query files')
+    require(isinstance(hashes, dict) and set(hashes) == set(names + auxiliary), 'invalid CPU per-query files')
+    for name in auxiliary:
+        require(sha(directory / name) == hashes[name], f'SHA mismatch: {directory / name}')
     pool, raw, recovered = [json.loads(bound_bytes(directory / name, hashes[name])) for name in names]
     require(all(type(record['query_id']) is int and record['query_id'] == oid for record in (pool, raw, recovered))
-            and recovered['raw_sha256'] == hashes[names[1]], 'CPU per-query output identity mismatch')
+            and recovered['raw_sha256'] == hashes[names[1]] and pool['logits_sha256'] == hashes[logits],
+            'CPU per-query output identity mismatch')
     require(pool['a_top25'] == raw['a_top25'] == baseline['a_top25']
             and pool['source_pids'] == raw['source_pids'] and raw['pubchem_shortlist'] == baseline['pubchem_shortlist'],
             'CPU candidate lanes differ from release')
@@ -674,7 +679,8 @@ def verify_cpu_candidates(directory, receipt, released, baseline):
                     and row['fused_rank'] == fused.get(key) and row['recalculated_key'] == row['candidate_key'] == key,
                     'CPU structure order or identity mismatch')
             if source == 'pool':
-                require(row['locations'] == [['pool', location]], 'CPU pool candidate location mismatch')
+                require(type(location) is int and row['locations'] == [['pool', location]]
+                        and type(row['locations'][0][1]) is int, 'CPU pool candidate location mismatch')
             else:
                 require(row['locations'] and row['smiles'] == location, 'CPU PubChem candidate location mismatch')
             by_source.setdefault((key, source), row['smiles'])
@@ -725,10 +731,12 @@ def bind_model_queries(m, root, split, queries, cfg, baseline):
                 and entry['draw_order'] == draw_offset + index
                 and type(entry['query_id']) is int and all(type(i) is int for i in entry['physical_rows']),
                 'invalid native candidate query')
-        binding = receipts[str(entry['query_id'])]
-        path = root / binding['path']
-        receipt = json.loads(bound_bytes(path, binding['sha256']))
-        require(json.dumps(receipt['query'], sort_keys=True) == json.dumps(entry, sort_keys=True) and receipt['contract_sha256'] == execution['contract']['sha256']
+        receipt_binding = receipts[str(entry['query_id'])]
+        path = root / receipt_binding['path']
+        receipt = json.loads(bound_bytes(path, receipt_binding['sha256']))
+        # Nested query/row/draw IDs must retain their JSON integer type.
+        require(json.dumps(receipt['query'], sort_keys=True) == json.dumps(entry, sort_keys=True)
+                and receipt['contract_sha256'] == execution['contract']['sha256']
                 and receipt['origin'] in ('new_cpu', 'frozen33'), 'candidate receipt needs its actual execution origin')
         if receipt['origin'] == 'frozen33':
             historical[entry['query_id']] = receipt
