@@ -318,14 +318,15 @@ def spectrum_features(s, contract=STRICT_CONTRACT):
     if contract == ION_CONTRACT:
         expected, charge, reason = ion_projection(s['raw_mode'], s['raw_adduct'])
         require((adduct, s['ion_reason']) == (expected, reason), 'model adduct or ion reason mismatch')
-        require((s['ce_value'], s['ce_unit']) == selected_ce(s), 'selected collision energy mismatch')
+        require((s['ce_value'], s['ce_unit']) == selected_ce(s, wire=True), 'selected collision energy mismatch')
     else:
         charge = signed_charge(adduct)
     require((contract == STRICT_CONTRACT or type(s['charge']) is int) and s['charge'] == charge, 'charge and adduct disagree')
     require(len(s['mz']) == len(s['intensity']), 'unaligned peaks')
-    peaks = [(m, i) for m, i in zip(s['mz'], s['intensity'])
-             if isinstance(m, (float, int)) and isinstance(i, (float, int))
-             and math.isfinite(m) and math.isfinite(i) and m > 0 and i > 0]
+    pairs = zip(s['mz'], s['intensity'])
+    if contract == ION_CONTRACT:
+        pairs = ((m, i) for m, i in pairs if m not in WIRE_MISSING and i not in WIRE_MISSING)
+    peaks = [(m, i) for m, i in pairs if math.isfinite(m) and math.isfinite(i) and m > 0 and i > 0]
     peaks.sort(key=lambda pair: -pair[1])
     require(peaks, 'spectrum has no usable peaks')
     base = peaks[0][1]
@@ -433,8 +434,14 @@ def rerank(items, scores):
     return permute(*candidate_fields(items), scores)
 
 
-def selected_ce(raw):
-    ev = [v for v in (raw['collision_energy_ev'] or []) if isinstance(v, (int, float)) and math.isfinite(v)]
+WIRE_MISSING = (None, 'nan', 'inf', '-inf')
+
+
+def selected_ce(raw, *, wire=False):
+    values = raw['collision_energy_ev'] or []
+    if wire:
+        values = (v for v in values if v not in WIRE_MISSING)
+    ev = [v for v in values if v is not None and math.isfinite(v)]
     if ev:
         value, unit = statistics.median(ev), 'eV'
     else:
@@ -582,6 +589,41 @@ def make_model_sidecar(physical_table, queries, split, inputs):
                 spectra=[dict(rows[i], query_id=qid, row_id=i) for qid, i in pairs])
 
 
+def historical_inputs(root, old, contract, split, receipts):
+    files = {k: checked(root, old[k]) for k in ('verification', 'freeze', 'queries', 'measured',
+                                                'input_binding', 'effective_config', 'probe')}
+    verified = read(files['verification'])['artifacts_sha256']
+    freeze = read(files['freeze'])
+    require(old['verification']['sha256'] == contract['previous'] and
+            verified['FREEZE.json'] == old['freeze']['sha256'] and freeze['labels_opened'] is False and
+            freeze['split'] == split, 'historical candidate verification mismatch')
+    frozen = freeze['artifacts_sha256']
+    inputs = {'measured.parquet': old['measured']['sha256'], 'queries.json': old['queries']['sha256']}
+    shared = dict(inputs, **{'input_binding.json': old['input_binding']['sha256'],
+                             'effective_config.json': old['effective_config']['sha256']})
+    binding, cfg = read(files['input_binding']), read(files['effective_config'])
+    require(all(verified[k] == frozen[k] == v for k, v in shared.items()) and binding['split'] == split and
+            all(binding['input_sha256'][k] == v for k, v in inputs.items()) and
+            cfg['input_binding_sha256'] == old['input_binding']['sha256'] and
+            contract['original_config'] == old['effective_config']['sha256'] and
+            files['probe'].name == 'probe.py' and cfg['source_sha256'][str(files['probe'].resolve())] == old['probe']['sha256'],
+            'historical candidate execution identity mismatch')
+    queries = read(files['queries'])
+    require([q['query_id'] for q in queries] == freeze['ids_in_order'] and
+            len(queries) == len(receipts) and set(freeze['ids_in_order']) == set(receipts),
+            'historical candidate query membership mismatch')
+    for q in queries:
+        qid = q['query_id']
+        receipt = receipts[qid]
+        require(all(q[k] == v for k, v in receipt['query'].items()) and
+                set(receipt['files']) == {f'{kind}_{qid}.json' for kind in ('pool', 'raw', 'structures')} and
+                all(frozen[k] == verified[k] == v for k, v in receipt['files'].items()),
+                'historical per-query candidate receipt mismatch')
+    return dict(verification_sha256=old['verification']['sha256'], freeze_sha256=old['freeze']['sha256'],
+                candidate_queries_sha256=inputs['queries.json'], measured_sha256=inputs['measured.parquet'],
+                executed_generator_sha256=old['probe']['sha256']), files['measured']
+
+
 def bind_model_queries(m, root, split, queries, cfg):
     # The worker reads a native queries.json and measured.parquet. The release
     # query is a separate serialization, and may use an independent opaque ID.
@@ -594,10 +636,15 @@ def bind_model_queries(m, root, split, queries, cfg):
     inputs = {'queries.json': execution['queries']['sha256'], 'measured.parquet': execution['measured']['sha256']}
     shared = dict(inputs, **{'input_binding.json': execution['input_binding']['sha256'],
                               'effective_config.json': execution['effective_config']['sha256']})
+    worker_name, draw_offset = 'worker.py', 0
+    if split == 'lockedtest':
+        worker_name, draw_offset = 'entry.py', effective['draw_order_offset']
+        require(effective['split'] == split and effective['actual_adapters'] == contract['adapters'] and
+                type(draw_offset) is int and draw_offset >= 0, 'locked candidate adapter binding mismatch')
     require(binding['split'] == split and all(binding['input_sha256'][k] == v for k, v in inputs.items())
             and effective['input_binding_sha256'] == execution['input_binding']['sha256']
             and all(contract['shared'][k] == v for k, v in shared.items())
-            and contract['adapters']['worker.py'] == cfg['effective_generator']['sha256'],
+            and contract['adapters'][worker_name] == cfg['effective_generator']['sha256'],
             'native candidate execution input or worker SHA mismatch')
     source = dict(physical_table_sha256=m['train_data']['sha256'],
                   release_queries_sha256=m['queries'][split]['sha256'],
@@ -607,22 +654,30 @@ def bind_model_queries(m, root, split, queries, cfg):
                   execution_contract_sha256=execution['contract']['sha256'])
     sidecar = read(checked(root, m['model_spectra'][split]))
     require(set(sidecar) == {'schema', 'split', 'inputs', 'spectra'} and sidecar['schema'] == ION_CONTRACT
-            and sidecar['split'] == split and sidecar['inputs'] == source, 'model sidecar input binding mismatch')
+            and sidecar['split'] == split, 'model sidecar schema mismatch')
 
+    historical = {}
     native_groups = {}
     receipts = execution['receipts']
     require(set(receipts) == {str(entry['query_id']) for entry in native},
             'missing per-query candidate execution receipt')
     for index, entry in enumerate(native):
-        require(set(entry) == {'query_id', 'draw_order', 'physical_rows'} and entry['draw_order'] == index
+        require(set(entry) == {'query_id', 'draw_order', 'physical_rows'} and entry['draw_order'] == draw_offset + index
                 and type(entry['query_id']) is int and all(type(i) is int for i in entry['physical_rows']),
                 'invalid native candidate query')
         receipt = read(checked(root, receipts[str(entry['query_id'])]))
         require(receipt['query'] == entry and receipt['contract_sha256'] == execution['contract']['sha256']
-                and receipt['origin'] == 'new_cpu', 'candidate receipt needs its actual execution origin')
+                and receipt['origin'] in ('new_cpu', 'frozen33'), 'candidate receipt needs its actual execution origin')
+        if receipt['origin'] == 'frozen33':
+            historical[entry['query_id']] = receipt
         native_groups[tuple(entry['physical_rows'])] = entry['query_id']
     require(len(native) == len(queries) == len(native_groups) == len(set(native_groups.values())),
             'native candidate query membership mismatch')
+    require(bool(historical) == ('previous' in contract) == ('frozen33' in execution),
+            'missing or unexpected historical execution bindings')
+    if historical:
+        source['frozen33'], old_measured = historical_inputs(root, execution['frozen33'], contract, split, historical)
+    require(sidecar['inputs'] == source, 'model sidecar input binding mismatch')
     expected = [(q['query_id'], s['row_id']) for q in queries for s in q['spectra']]
     model = sidecar['spectra']
     require(all(set(s) == ION_FIELDS | {'query_id', 'row_id'} and
@@ -639,11 +694,15 @@ def bind_model_queries(m, root, split, queries, cfg):
         for original in q['spectra']:
             spec = dict(next(cursor))
             del spec['query_id']
-            require(all(original[k] == spec[k] for k in ('precursor_mz', 'mz', 'intensity', 'ce_value', 'ce_unit')),
+            require(all(original[k] == spec[k] for k in ('precursor_mz', 'ce_value', 'ce_unit'))
+                    and all(wire_numbers(original[k]) == spec[k] for k in ('mz', 'intensity')),
                     'original release observation differs from model spectrum')
             spectrum_features({k: spec[k] for k in ION_FIELDS}, ION_CONTRACT)
             spectra.append(spec)
         result.append(dict(q, spectra=spectra))
+    if historical:
+        subset = [q for q in result if native_ids[q['query_id']] in historical]
+        validate_features(old_measured, subset, contract=ION_CONTRACT, native_ids=native_ids)
     validate_features(measured, result, contract=ION_CONTRACT, native_ids=native_ids)
     return result
 
