@@ -4,9 +4,11 @@ from __future__ import annotations
 import argparse
 import ast
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import lru_cache
 import hashlib
+import io
 import json
 import math
 import os
@@ -51,6 +53,9 @@ BIND = ('row_id', 'smiles', 'score_key', 'identity_group', 'component_id', 'sour
 # Independent publications. No real protocol or development-label release has been enrolled.
 # Keys are absolute manifest paths. Fixture tests install synthetic pins in process only.
 TRAIN_RELEASES = {}
+# Read-only for pilot processes. The independent preparer publishes one record per input manifest.
+TRAIN_CUSTODY = ROOT/'outputs/own_graph_train_custody'
+BASELINE_SHA = '6ca77ff438fba8804bcf966cecd48189ad3ee908418bfd6e367a4480d3564ea9'
 # Fixed executor-side directory administered by the independent resource custodian.
 PROBE_AUTHORITY = Path('/etc/casmi-own-graph/probe-train')
 PROBE_CLAIMS = Path('/var/lib/casmi-own-graph/probe-claims')
@@ -114,6 +119,14 @@ def bound_bytes(path, digest):
     return data
 
 
+def payload_bytes(root, binding):
+    return bound_bytes(root / binding['path'], binding['sha256'])
+
+
+def payload_lines(root, binding):
+    return [json.loads(line) for line in io.BytesIO(payload_bytes(root, binding))]
+
+
 def frozen_module(path, digest):
     module = ModuleType(path.stem)
     module.__file__ = str(path)
@@ -172,7 +185,7 @@ def check_native_prep(m, publication):
 
 def allocation_rows(root, m):
     by_row, owners, query_groups = {}, {}, {}
-    for r in jsonlines(checked(root, m['allocation'])):
+    for r in payload_lines(root, m['allocation']):
         require(set(r) == {'row_id', 'component_id', 'query_id', 'split'}, 'unexpected blind allocation fields')
         row, component, qid, split = (r[k] for k in ('row_id', 'component_id', 'query_id', 'split'))
         require(isinstance(component, str) and str(UUID(component)) == component and UUID(component).version == 4,
@@ -627,6 +640,30 @@ def data_path(m, root):
     return path
 
 
+@contextmanager
+def train_table(m, root):
+    path = data_path(m, root)
+    binding = m['train_data']
+    if m['purpose'] == 'fixture':
+        with io.BytesIO(bound_bytes(path, binding['sha256'])) as table:
+            yield table
+        return
+
+    # Stream the official table and let Parquet consume the same open file.
+    with path.open('rb') as table:
+        before = os.fstat(table.fileno())
+        require((before.st_size, before.st_mtime_ns) == (binding['bytes'], binding['mtime_ns']),
+                'official physical table stat changed before verification')
+        require(hashlib.file_digest(table, 'sha256').hexdigest() == OFFICIAL_SHA,
+                'official physical table SHA mismatch')
+        table.seek(0)
+        yield table
+        after = os.fstat(table.fileno())
+        require((after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+                == (before.st_size, before.st_mtime_ns, before.st_ctime_ns),
+                'official physical table changed during preparation')
+
+
 def make_model_sidecar(physical_table, queries, split, inputs):
     pairs = [(q['query_id'], s['row_id']) for q in queries for s in q['spectra']]
     ids = {i for _, i in pairs}
@@ -949,7 +986,7 @@ def packed_query(q, contract=STRICT_CONTRACT):
 
 
 def training_allocation(m, root):
-    rows = jsonlines(checked(root, m['train_rows']))
+    rows = payload_lines(root, m['train_rows'])
     allocation = allocation_rows(root, m)
     require({r['row_id']: r['component_id'] for r in rows}
             == {i: c for i, (c, _, split) in allocation.items() if split == 'train'},
@@ -957,12 +994,12 @@ def training_allocation(m, root):
     return rows, allocation
 
 
-def build_training_cache(m, root, rows, allocation, table, train_stage=False):
-    if train_stage:
-        check_native_membership(checked(root, m['native_members']), rows)
-        verify_training_authority(rows, checked(root, m['authority']))
-        count = 44112 if m['purpose'] == 'production' else read(checked(root, m['isolation']))['negative_pairs']
-        negatives = ordered_pair_keys(training_members(rows), checked(root, m['negatives']), count)
+def build_training_cache(m, root, rows, allocation, table, *, negative_count=None):
+    if negative_count is not None:
+        check_native_membership(io.BytesIO(payload_bytes(root, m['native_members'])), rows)
+        verify_training_authority(rows, io.BytesIO(payload_bytes(root, m['authority'])))
+        negatives = ordered_pair_keys(training_members(rows), io.BytesIO(payload_bytes(root, m['negatives'])),
+                                      negative_count)
     elif m['purpose'] == 'production':
         require(sha(table) == OFFICIAL_SHA, 'official physical train table SHA mismatch')
         require(sha(AUTHORITY) == AUTHORITY_SHA, 'official structure authority changed')
@@ -975,7 +1012,7 @@ def build_training_cache(m, root, rows, allocation, table, train_stage=False):
         negatives = mine_negatives(rows)
     contract = m.get('spectrum_contract', STRICT_CONTRACT)
     observations = {} if contract == ION_CONTRACT else None
-    if observations is not None and m['purpose'] == 'fixture':
+    if observations is not None and m['purpose'] == 'fixture' and negative_count is None:
         require(sha(table) == m['train_data']['sha256'], 'fixture physical table SHA mismatch')
     spectra = training_spectra(table, rows, contract, observations)
     graphs = {}
@@ -998,7 +1035,8 @@ def build_training_cache(m, root, rows, allocation, table, train_stage=False):
 
 
 def train_manifest(path):
-    pin = TRAIN_RELEASES.get(path.resolve())
+    path = path.resolve()
+    pin = TRAIN_RELEASES.get(path)
     require(pin is not None, 'NO_GO: no independent training publication for manifest')
     digest, publication, publication_sha = pin
     m = json.loads(bound_bytes(path, digest))
@@ -1021,11 +1059,11 @@ def train_manifest(path):
             isolation='5b42a6864f0d367dd18e69a22abbc51838eeea0b0d4c5b1bf8dff7564eb97f11',
             observations='0b2aa2d7bb0543a543f4787a0a79aa164325f33861d338be34e9e15eaf8dda65')
         require(all(m[k]['sha256'] == v for k, v in frozen.items()), 'frozen training identity changed')
-    return m, publication_sha
+    return path, m, digest, publication_sha
 
 
 def check_train_proof(m, root, allocation):
-    proof = read(checked(root, m['isolation']))
+    proof = json.loads(payload_bytes(root, m['isolation']))
     checks = {'complete alias graph', 'all selected full aliases including intermediates',
               'frozen draw order and arm counts', 'original query membership, order and minimum physical number',
               'disjoint cohorts and mapped history', 'all frozen negative endpoints rank and formula'}
@@ -1050,6 +1088,10 @@ def check_train_proof(m, root, allocation):
                 and all(len({qid for _, qid in partitions[s]}) == n
                         for s, n in [('dev', 256), ('lockedtest', 1024)]),
                 'frozen training membership or evaluation draw differs')
+        return 44112
+    count = proof['negative_pairs']
+    require(type(count) is int and count > 0, 'invalid fixture negative count')
+    return count
 
 
 def raw_helper_hashes():
@@ -1071,20 +1113,20 @@ def raw_helper_hashes():
 
 
 def check_train_draft(m, root, rows, observations):
-    metadata = read(checked(root, m['draft_metadata']))
+    metadata = json.loads(payload_bytes(root, m['draft_metadata']))
     binding = metadata['binding']
-    draft = checked(root, m['observations'])
+    draft = payload_bytes(root, m['observations'])
     require(metadata['status'] == 'DRAFT_NOT_REGISTERED'
             and metadata['official']['receipt_sha256'] == m['train_data']['sha256']
             and metadata['train_rows']['sha256'] == m['train_rows']['sha256']
             and metadata['output']['sha256'] == m['observations']['sha256']
-            and metadata['output']['bytes'] == draft.stat().st_size
+            and metadata['output']['bytes'] == len(draft)
             and metadata['output']['rows'] == len(rows)
             and binding['ast_sha256'] == raw_helper_hashes()
             and binding['chem_sha256'] == sha(chem.__file__)
             and binding['ion_contract'] == ION_CONTRACT and binding['observation_fields'] == sorted(ION_FIELDS)
             and binding['official_columns'] == PHYSICAL + ['normalized_smiles'], 'draft physical/helper binding mismatch')
-    with draft.open() as source:
+    with io.BytesIO(draft) as source:
         for line, row in zip(source, rows, strict=True):
             actual = json.loads(line)
             expected = observations[row['row_id']]
@@ -1094,61 +1136,106 @@ def check_train_draft(m, root, rows, observations):
 
 
 def train_encoding():
+    from importlib.util import find_spec
+    expected = ROOT/'src/baseline.py'
+    spec = find_spec('baseline')
+    require(spec is not None and spec.origin and Path(spec.origin).resolve() == expected,
+            'unexpected graph dependency origin')
+    if 'baseline' not in sys.modules:
+        require(sha(expected) == BASELINE_SHA, 'graph dependency identity changed before import')
+    import baseline
+    actual = Path(baseline.__file__).resolve()
+    require(actual == expected and sha(actual) == BASELINE_SHA, 'graph dependency identity changed')
     return dict(contract=ION_CONTRACT, adduct_vocab=list(ADDUCT_VOCAB), ce_units=list(UNITS),
-                peak_limit=100, chem_sha256=sha(chem.__file__))
+                peak_limit=100, chem_sha256=sha(chem.__file__),
+                graph_dependency=dict(path=str(actual), sha256=BASELINE_SHA))
+
+
+def train_environment():
+    from importlib.metadata import version
+    return dict(python=platform.python_version(), packages={k: version(k) for k in
+                ('torch', 'pyarrow', 'rdkit', 'numpy')})
 
 
 def prepare_train(path, out):
-    from importlib.metadata import version
-    m, publication_sha = train_manifest(path)
+    path, m, digest, publication_sha = train_manifest(path)
     root = path.parent
+    encoding = train_encoding()
     rows, allocation = training_allocation(m, root)
-    check_train_proof(m, root, allocation)
-    table = data_path(m, root)
-    require(sha(table) == m['train_data']['sha256'], 'training physical SHA mismatch')
-    pack = build_training_cache(m, root, rows, allocation, table, train_stage=True)
+    count = check_train_proof(m, root, allocation)
+    with train_table(m, root) as table:
+        pack = build_training_cache(m, root, rows, allocation, table, negative_count=count)
     check_train_draft(m, root, rows, pack['observations'])
     out.mkdir(parents=True, exist_ok=False)
     cache = out/'training.pt'
     torch.save(pack, cache)
     sizes = [len(ids) for ids in pack['groups'].values()]
     write(out/'TRAIN_INPUT_VERIFIED.json', dict(schema='own_graph_train_verified_v1', stage='TRAIN_INPUT_VERIFIED',
-          purpose=m['purpose'], manifest_sha256=sha(path), publication_sha256=publication_sha,
+          purpose=m['purpose'], manifest_sha256=digest, publication_sha256=publication_sha,
           inputs={k: m[k]['sha256'] for k in TRAIN_INPUTS}, config=CONFIG, code_sha256=sha(SOURCE),
-          encoding=train_encoding(), rows=len(rows), components=len(sizes), historical_exposure='unknown',
+          encoding=encoding, rows=len(rows), components=len(sizes), historical_exposure='unknown',
           global_fresh_certified=False, training=dict(**ref(cache), bytes=cache.stat().st_size),
           sampling=dict(component='uniform_without_replacement', within_component='uniform_physical_row',
                         ordered_members_sha256=m['train_rows']['sha256'], multiplicities=dict(Counter(sizes))),
-          environment=dict(python=platform.python_version(), packages={k: version(k) for k in
-                           ('torch', 'pyarrow', 'rdkit', 'numpy')})))
+          environment=train_environment()))
+
+
+def verified_train_cache(path, receipt):
+    path, m, digest, publication_sha = train_manifest(path)
+    custody = TRAIN_CUSTODY / (digest + '.json')
+    require(custody.resolve() == custody and custody.is_file(), 'NO_GO: independent training custody required')
+    record = read(custody)
+    receipt = receipt.resolve()
+    cache = receipt.parent/'training.pt'
+    inputs = {k: m[k]['sha256'] for k in TRAIN_INPUTS}
+    identity = dict(stage='TRAIN_INPUT_VERIFIED', purpose=m['purpose'], manifest_sha256=digest,
+                    publication_sha256=publication_sha, inputs=inputs, code_sha256=sha(SOURCE),
+                    environment=train_environment())
+    require(record.get('schema') == 'own_graph_train_custody_v1'
+            and all(record.get(k) == expected for k, expected in identity.items())
+            and record.get('manifest_path') == str(path) and receipt.name == 'TRAIN_INPUT_VERIFIED.json'
+            and record.get('receipt_path') == str(receipt) and record.get('cache_path') == str(cache)
+            and cache.resolve() == cache, 'training custody identity or output path mismatch')
+    v = json.loads(bound_bytes(receipt, record['receipt_sha256']))
+    training = dict(path='training.pt', sha256=record['cache_sha256'], bytes=record['cache_bytes'])
+    require(v.get('schema') == 'own_graph_train_verified_v1' and v.get('training') == training
+            and all(v.get(k) == expected for k, expected in identity.items())
+            and all(v.get(k) == record[k] for k in ('sampling', 'rows', 'components'))
+            and v.get('config') == CONFIG and v.get('encoding') == train_encoding()
+            and v.get('historical_exposure') == 'unknown' and v.get('global_fresh_certified') is False,
+            'training receipt differs from independent custody or implementation')
+    sampling = v['sampling']
+    histogram = sampling['multiplicities']
+    require(sampling['component'] == 'uniform_without_replacement'
+            and sampling['within_component'] == 'uniform_physical_row'
+            and sampling['ordered_members_sha256'] == inputs['train_rows']
+            and all(re.fullmatch(r'[1-9][0-9]*', n) and type(k) is int and k > 0 for n, k in histogram.items())
+            and sum(histogram.values()) == v['components']
+            and sum(int(n)*k for n, k in histogram.items()) == v['rows']
+            and (m['purpose'] != 'production' or (v['rows'], v['components']) == (20005, 8192)),
+            'training custody sampling or membership mismatch')
+    data = bound_bytes(cache, training['sha256'])
+    require(len(data) == training['bytes'], 'training custody cache size mismatch')
+    return v, record['receipt_sha256'], data
 
 
 def verified_train(path, receipt):
-    m, publication_sha = train_manifest(path)
-    v = read(receipt)
-    require(v.get('schema') == 'own_graph_train_verified_v1' and v.get('stage') == 'TRAIN_INPUT_VERIFIED'
-            and v.get('purpose') == m['purpose'] and v.get('manifest_sha256') == sha(path)
-            and v.get('publication_sha256') == publication_sha and v.get('code_sha256') == sha(SOURCE)
-            and v.get('config') == CONFIG and v.get('encoding') == train_encoding()
-            and v.get('inputs') == {k: m[k]['sha256'] for k in TRAIN_INPUTS}
-            and v['training']['path'] == 'training.pt', 'invalid training receipt identity')
-    cache = checked(receipt.parent, v['training'])
-    require(cache.stat().st_size == v['training']['bytes'], 'training cache size changed')
-    return v
+    return verified_train_cache(path, receipt)[0]
 
 
 def probe_approval(path, receipt, approval, *, claim=False):
-    v = verified_train(path, receipt)
+    v, receipt_sha, _ = verified_train_cache(path, receipt)
+    approval = approval.resolve()
     run = approval.stem
     require(re.fullmatch(r'[0-9a-f-]{36}', run) and str(UUID(run)) == run and UUID(run).version == 4
-            and approval.resolve() == PROBE_AUTHORITY / f'{run}.json', 'NO_GO: independent probe approval required')
+            and approval == PROBE_AUTHORITY / f'{run}.json', 'NO_GO: independent probe approval required')
     payload = approval.read_bytes()
     a = json.loads(payload)
     require(a.get('schema') == 'own_graph_resource_approval_v1' and a.get('stage') == 'probe-train'
             and a.get('purpose') == v['purpose'] and a.get('approved') is True and a.get('approved_by')
             and a.get('run_id') == run and a.get('executor') == platform.node()
             and a.get('gpu_uuid') and re.fullmatch(r'GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', a['gpu_uuid'])
-            and a.get('receipt_sha256') == sha(receipt) and a.get('manifest_sha256') == sha(path)
+            and a.get('receipt_sha256') == receipt_sha and a.get('manifest_sha256') == v['manifest_sha256']
             and a.get('source_sha256') == v['code_sha256'] and a.get('cache_sha256') == v['training']['sha256'],
             'NO_GO: probe approval identity mismatch')
     expiry = datetime.fromisoformat(a['expires_utc'])
@@ -1239,9 +1326,11 @@ def diagnostic_batches(pack, run_step, synchronize, save_reload):
                 projected_training_seconds_at_sample_max=max(times)*CONFIG['steps'])
 
 
-def _diagnose_training_cache(cache, scratch, device):
+def _diagnose_training_cache(path, receipt, scratch, device):
     start = time.monotonic()
-    pack = torch.load(cache, weights_only=True, map_location='cpu')
+    _, _, cache = verified_train_cache(path, receipt)
+    pack = torch.load(io.BytesIO(cache), weights_only=True, map_location='cpu')
+    del cache
     load_seconds = time.monotonic()-start
     torch.manual_seed(CONFIG['seed'])
     model = DualEncoder().to(device)
