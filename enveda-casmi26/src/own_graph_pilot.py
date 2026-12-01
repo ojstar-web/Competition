@@ -16,6 +16,7 @@ import statistics
 import subprocess
 import sys
 import time
+import tempfile
 
 import torch
 from torch import nn
@@ -28,8 +29,13 @@ from casmi import chem
 
 CONFIG = dict(seed=20261202, batch=32, steps=2000, temperature=.1, lr=3e-4, wd=.01)
 OFFICIAL_SHA = '9423f90ec08b941a9646b535bf0606183e86ff0c5a297978f5a70693d41bcd98'
+AUTHORITY = ROOT/'outputs/fold0_fp_prior_validation_20261110_01/inputs/casmi26-identity-disjoint-validation-folds/structures.parquet'
+AUTHORITY_SHA = '7c16c4968a15956e94eba58e3ff94d4a6c2f6899b10a2f2824047601a46bd6c8'
 SOURCE = Path(__file__).resolve()
 UNITS = ('eV', 'NCE', 'V', 'unknown', 'missing')
+# Additional precursor adducts observed in the selected official training rows.
+EXTRA_CHARGES = {'[M+Na2]2+': 2, '[M+C2H3NNa]+': 1, '[3M+Ca]2+': 2}
+ADDUCT_VOCAB = (*chem.ADDUCT_LIST, *EXTRA_CHARGES)
 SPEC_FIELDS = {'precursor_mz', 'charge', 'adduct', 'ce_value', 'ce_unit', 'mz', 'intensity'}
 BIND = ('row_id', 'smiles', 'score_key', 'identity_group', 'component_id', 'source', 'fold', 'split')
 
@@ -74,10 +80,24 @@ def jsonlines(path):
 
 def manifest(path):
     m = read(path)
-    require(m.get('status') == 'CPU_READY', 'CPU_READY manifest required')
+    require(m.get('status') == 'CPU_READY', f"CPU_READY manifest required, received {m.get('status')!r}")
     require(m.get('schema') == 'own_graph_v1' and m['purpose'] in ('fixture', 'production'),
             'unknown manifest schema or purpose')
     return m
+
+
+def check_native_prep(m, root):
+    if m['purpose'] == 'production':
+        require('native_prep' in m, 'missing native prep binding')
+        path = checked(root, m['native_prep'])
+        native = read(path)
+        require(native['status'] == 'CPU_READY' and native['decision'] != 'NO_GO',
+                'native prep manifest has not cleared the fresh split')
+        ready_sha = native['artifacts']['CPU_READY.json']['sha256']
+        ready = read(checked(path.parent, dict(path='CPU_READY.json', sha256=ready_sha)))
+        require(ready['status'] == 'CPU_READY' and ready['decision'] != 'NO_GO'
+                and ready['fresh_split_ready'] is True and ready['training_candidates_ready'] is True,
+                'native prep readiness receipt incomplete')
 
 
 @lru_cache(maxsize=32768)
@@ -165,12 +185,20 @@ def mine_negatives(rows):
     return result
 
 
+def signed_charge(adduct):
+    if adduct in EXTRA_CHARGES:
+        return EXTRA_CHARGES[adduct]
+    require(adduct in chem.ADDUCTS, 'unresolved precursor adduct')
+    _, z, _, sign = chem.ADDUCTS[adduct]
+    return sign * z
+
+
 def spectrum_features(s):
     require(set(s) == SPEC_FIELDS, 'unexpected spectral fields')
     precursor, adduct = s['precursor_mz'], s['adduct']
-    require(math.isfinite(precursor) and precursor > 0 and adduct in chem.ADDUCTS, 'invalid precursor/adduct')
-    _, z, _, polarity = chem.ADDUCTS[adduct]
-    require(s['charge'] == polarity * z, 'charge and adduct disagree')
+    require(math.isfinite(precursor) and precursor > 0, 'invalid precursor')
+    charge = signed_charge(adduct)
+    require(s['charge'] == charge, 'charge and adduct disagree')
     require(len(s['mz']) == len(s['intensity']), 'unaligned peaks')
     peaks = [(m, i) for m, i in zip(s['mz'], s['intensity'])
              if math.isfinite(m) and math.isfinite(i) and m > 0 and i > 0]
@@ -183,9 +211,9 @@ def spectrum_features(s):
     unit, value = s['ce_unit'], s['ce_value']
     require(unit in UNITS and (value is None or math.isfinite(value)) and
             (unit != 'missing' or value is None), 'invalid collision energy')
-    meta = [precursor / 1000, polarity * z, 0. if value is None else value / 100,
+    meta = [precursor / 1000, charge, 0. if value is None else value / 100,
             float(value is None)] + [float(unit == u) for u in UNITS]
-    meta.extend(float(adduct == a) for a in chem.ADDUCT_LIST)
+    meta.extend(float(adduct == a) for a in ADDUCT_VOCAB)
     return x, torch.tensor(meta, dtype=torch.float32)
 
 
@@ -224,7 +252,7 @@ def batch_graphs(graphs):
 class DualEncoder(nn.Module):
     def __init__(self):
         super().__init__()
-        n_meta = 4 + len(UNITS) + len(chem.ADDUCT_LIST)
+        n_meta = 4 + len(UNITS) + len(ADDUCT_VOCAB)
         self.peaks = nn.Sequential(nn.Linear(3 + n_meta, 128), nn.SiLU(), nn.Linear(128, 128), nn.SiLU())
         self.attention = nn.Linear(128, 1)
         self.elements = nn.Embedding(119, 128)
@@ -283,31 +311,57 @@ def rerank(items, scores):
 
 def native_spectrum(raw):
     adduct = raw['adduct']
-    require(adduct in chem.ADDUCTS, 'unresolved physical row adduct')
-    _, z, _, sign = chem.ADDUCTS[adduct]
-    require(raw['ionization_mode'] == ('positive' if sign == 1 else 'negative'), 'row polarity mismatch')
+    charge = signed_charge(adduct)
+    require(raw['ionization_mode'] == ('positive' if charge > 0 else 'negative'), 'row polarity mismatch')
     ev = [v for v in (raw['collision_energy_ev'] or []) if v is not None and math.isfinite(v)]
     if ev:
         value, unit = statistics.median(ev), 'eV'
     else:
         original, unit = raw['collision_energy_orig'], raw['collision_energy_orig_units'] or 'missing'
         unit = unit if unit in UNITS else 'unknown'
-        numeric = original is not None and re.fullmatch(r'[+-]?(?:\d+\.?\d*|\.\d+)', original.strip())
-        value = float(original) if numeric and unit != 'missing' else None
-    return dict(precursor_mz=raw['precursor_mz'], charge=z * sign, adduct=adduct,
+        match = re.fullmatch(r'([+-]?(?:\d+\.?\d*|\.\d+))\s*(eV|V|NCE|%)?',
+                             original.strip(), re.IGNORECASE) if original is not None else None
+        value = None
+        if match and unit != 'missing':
+            suffix = (match[2] or '').upper()
+            if not suffix or suffix == unit.upper() or (suffix == '%' and unit == 'NCE'):
+                value = float(match[1])
+    return dict(precursor_mz=raw['precursor_mz'], charge=charge, adduct=adduct,
                 mz=raw['ms2_mzs'], intensity=raw['ms2_normalized_intensities'], ce_unit=unit, ce_value=value)
 
 
-def training_spectra(path, rows):
+def check_native_membership(path, rows):
+    import pyarrow.parquet as pq
+    fields = ['physical_row', 'scorekey', 'identity_group', 'ingest_lib']
+    table = pq.read_table(path, columns=fields, use_threads=False)
+    bound = Counter(zip(*(table[name].to_pylist() for name in fields)))
+    actual = Counter((r['row_id'], r['score_key'], r['identity_group'], r['source']) for r in rows)
+    require(actual == bound, 'native training membership differs from normalized rows')
+
+
+def verify_training_authority(rows, authority):
+    import pyarrow.parquet as pq
+    smiles = sorted({r['smiles'] for r in rows})
+    fields = ['smiles', 'scorer_key', 'identity_group', 'fold_identity']
+    selected = pq.read_table(authority, columns=fields, filters=[('smiles', 'in', smiles)], use_threads=False)
+    identities = defaultdict(set)
+    for r in selected.to_pylist():
+        identities[r['smiles']].add((r['scorer_key'], r['identity_group'], r['fold_identity']))
+    for r in rows:
+        require(identities[r['smiles']] == {(r['score_key'], r['identity_group'], r['fold'])},
+                f"training identity differs from exact-SMILES authority at row {r['row_id']}")
+
+
+PHYSICAL = ['ingest_lib', 'ionization_mode', 'adduct', 'precursor_mz', 'ms2_mzs',
+            'ms2_normalized_intensities', 'collision_energy_ev', 'collision_energy_orig',
+            'collision_energy_orig_units']
+
+
+def physical_rows(path, ids, columns):
     import pyarrow.parquet as pq
     pf = pq.ParquetFile(path)
-    wanted = sorted(r['row_id'] for r in rows)
-    by_row = {r['row_id']: r for r in rows}
-    spectra = {}
+    wanted = sorted(ids)
     offset = cursor = 0
-    columns = ['normalized_smiles', 'ingest_lib', 'ionization_mode', 'adduct', 'precursor_mz',
-               'ms2_mzs', 'ms2_normalized_intensities', 'collision_energy_ev', 'collision_energy_orig',
-               'collision_energy_orig_units']
     for group in range(pf.num_row_groups):
         end = offset + pf.metadata.row_group(group).num_rows
         if cursor < len(wanted) and wanted[cursor] < end:
@@ -315,15 +369,36 @@ def training_spectra(path, rows):
                 while cursor < len(wanted) and wanted[cursor] < offset + len(batch):
                     idx = wanted[cursor]
                     raw = batch.slice(idx - offset, 1).to_pylist()[0]
-                    r = by_row[idx]
-                    require(raw['ingest_lib'] == r['source'] and raw['normalized_smiles'] == r['smiles'],
-                            f'physical row source/structure mismatch: {idx}')
-                    spectra[idx] = spectrum_features(native_spectrum(raw))
+                    yield idx, raw
                     cursor += 1
                 offset += len(batch)
         offset = end
-    require(cursor == len(rows), 'physical row outside official table')
+    require(cursor == len(wanted), 'physical row outside official table')
+
+
+def training_spectra(path, rows):
+    by_row = {r['row_id']: r for r in rows}
+    spectra = {}
+    for idx, raw in physical_rows(path, by_row, PHYSICAL + ['normalized_smiles']):
+        r = by_row[idx]
+        require(raw['ingest_lib'] == r['source'] and raw['normalized_smiles'] == r['smiles'],
+                f'physical row source/structure mismatch: {idx}')
+        spectra[idx] = spectrum_features(native_spectrum(raw))
     return spectra
+
+
+def blind_provenance(path, queries, allocation):
+    ids = {str(q['query_id']): [s['row_id'] for s in q['spectra']] for q in queries}
+    require(ids == allocation, 'physical query allocation differs from isolation audit')
+    by_row = {s['row_id']: s for q in queries for s in q['spectra']}
+    sources = {}
+    # The physical projection excludes structures, formula, identity and labels.
+    for idx, raw in physical_rows(path, by_row, PHYSICAL):
+        given = spectrum_features({k: by_row[idx][k] for k in SPEC_FIELDS})
+        native = spectrum_features(native_spectrum(raw))
+        require(all(torch.equal(a, b) for a, b in zip(given, native)), f'blind physical spectrum mismatch: {idx}')
+        sources[idx] = raw['ingest_lib']
+    return sources
 
 
 def data_path(m, root):
@@ -367,13 +442,27 @@ def blind_queries(m, root, split):
         else:
             require(generation['ruler2_pool'] and generation['ood_removal_verified'] is True and
                     all(r['pool_ppm'] == 10 for r in source), 'expected explicit OOD pool and 10 ppm')
+            pool = (root / generation['ruler2_pool']).resolve()
+            audit = read(checked(root, generation['pool_audit']))
+            require(audit['split'] == split and audit['queries_sha256'] == m['queries'][split]['sha256']
+                    and audit['query_ids'] == [q['query_id'] for q in queries] and audit['excluded_ood_overlap'] == 0,
+                    'split pool receipt differs from measured queries or OOD membership')
+            require(set(audit['files']) == {'pool_meta.parquet', 'pool_fp.npy', 'fp_bits.npy'},
+                    'incomplete reduced pool')
+            for name, binding in audit['files'].items():
+                require(binding['path'] == name, 'wrong reduced pool filename')
+                checked(pool, binding)
         original = {r['query_id']: policy.rank('alternate2_1', r) for r in source}
         sources = {}
         for r in source:
             origins = {}
-            for field, origin in [('a_top25', 'pool'), ('pubchem_shortlist', 'pubchem')]:
-                for key, _, tag in r[field]:
-                    require(tag == origin and origins.setdefault(key, origin) == origin, 'ambiguous candidate origin')
+            # The native policy returns keys only. Bind source at the first selected appearance.
+            pool, pc = r['a_top25'], r['pubchem_shortlist']
+            for lane, origin in ((pool, 'pool'), (pc, 'pubchem')):
+                require(all(tag == origin for _, _, tag in lane), 'invalid native candidate origin')
+            for i in range(25):
+                for key, _, origin in pool[2*i:2*i+2] + pc[i:i+1]:
+                    origins.setdefault(key, origin)
             sources[r['query_id']] = origins
         skipped = set(generation['skipped'])
         require(len(original) == len(source) and not skipped.intersection(original)
@@ -396,6 +485,7 @@ def packed_query(q):
 
 def prepare(path, out):
     m, root = manifest(path), path.parent
+    check_native_prep(m, root)
     rows = jsonlines(checked(root, m['train_rows']))
     iso = jsonlines(checked(root, m['isolation']))
     check_isolation(iso)
@@ -405,8 +495,16 @@ def prepare(path, out):
     inventory = {(*identity_pair(r), r['component_id'], r['split']) for r in iso}
     require(all((*identity_pair(r), r['component_id'], 'train') in inventory for r in rows),
             'training row missing from bound isolation inventory')
+    table = data_path(m, root)
+    if m['purpose'] == 'production':
+        require(sha(table) == OFFICIAL_SHA, 'official physical train table SHA mismatch')
+        require(sha(AUTHORITY) == AUTHORITY_SHA, 'official structure authority changed')
+        native_path = checked(root, m['native_prep'])
+        row_sha = read(native_path)['artifacts']['train_rows.parquet']['sha256']
+        check_native_membership(checked(native_path.parent, dict(path='train_rows.parquet', sha256=row_sha)), rows)
+        verify_training_authority(rows, AUTHORITY)
     negatives = mine_negatives(rows)
-    spectra = training_spectra(data_path(m, root), rows)
+    spectra = training_spectra(table, rows)
     graphs = {}
     groups = defaultdict(list)
     for r in rows:
@@ -424,6 +522,10 @@ def prepare(path, out):
         for split, n in [('dev', 128), ('lockedtest', 512)]:
             parts = [r for r in iso if r['split'] == split]
             arms = {arm: {r['component_id'] for r in parts if r['arm'] == arm} for arm in ('control', 'ood')}
+            owners = {}
+            for r in parts:
+                require(r['query_ids'] and all(owners.setdefault(qid, r['component_id']) == r['component_id']
+                        for qid in r['query_ids']), 'ambiguous or missing query allocation')
             require(all(r['fold'] == 1 and r['arm'] in arms for r in parts) and
                     all(len(v) == n for v in arms.values()) and not arms['control'] & arms['ood'],
                     f'invalid {split} cohort')
@@ -434,8 +536,12 @@ def prepare(path, out):
     seen_row_ids = set(spectra)
     for split in m['queries']:
         require(split in ('dev', 'lockedtest', 'history'), 'unknown blind partition')
-        blind[split] = [packed_query(q) for q in blind_queries(m, root, split)]
+        queries = blind_queries(m, root, split)
+        blind[split] = [packed_query(q) for q in queries]
         if m['purpose'] == 'production':
+            sources = blind_provenance(table, queries, audit['physical_rows'][split])
+            for q in blind[split]:
+                q['row_sources'] = [sources[i] for i in q['row_ids']]
             expected = {i for r in iso if r['split'] == split for i in r['query_ids']}
             require(expected == {q['query_id'] for q in blind[split]}, 'incomplete blind query inventory')
         ids = {i for q in blind[split] for i in q['row_ids']}
@@ -452,7 +558,7 @@ def prepare(path, out):
         qrefs[split] = ref(qp)
     write(out/'VERIFIED.json', dict(schema='own_graph_verified_v1', purpose=m['purpose'],
           manifest_sha256=sha(path), code_sha256=sha(SOURCE), config=CONFIG, rows=len(rows), anchors=len(groups),
-          training=ref(pack), blind=qrefs))
+          training=ref(pack), blind=qrefs, blind_counts={s: len(q) for s, q in blind.items()}))
 
 
 def verified(path, receipt):
@@ -460,6 +566,7 @@ def verified(path, receipt):
     require(v['schema'] == 'own_graph_verified_v1' and v['manifest_sha256'] == sha(path)
             and v['config'] == CONFIG and v['code_sha256'] == sha(SOURCE) and v['purpose'] == m['purpose'],
             'verified receipt differs from manifest/config/code')
+    check_native_prep(m, path.parent)
     return m, v
 
 
@@ -475,6 +582,7 @@ def training_gate(path, receipt, approval, mode):
             datetime.fromisoformat(a['expires_utc'].replace('Z', '+00:00')) > datetime.now(timezone.utc),
             'GPU resource approval invalid, stale or not scoped to this run')
     data_path(m, path.parent)
+    require(sha(AUTHORITY) == AUTHORITY_SHA, 'official structure authority changed')
     for field in ('isolation', 'train_rows', 'isolation_audit'):
         checked(path.parent, m[field])
     for split in m['queries']:
@@ -544,7 +652,8 @@ def infer_scores(model, q, device):
 def rank_record(model, q, device):
     scores = infer_scores(model, q, device)
     return dict(query_id=q['query_id'], row_ids=q['row_ids'], baseline_keys=q['keys'], scores=scores,
-                ranked_keys=permute(q['keys'], q['formulas'], scores))
+                ranked_keys=permute(q['keys'], q['formulas'], scores),
+                **({'row_sources': q['row_sources']} if 'row_sources' in q else {}))
 
 
 def smi(fields, selector):
@@ -562,8 +671,7 @@ def free_memory(uuid):
 
 def probe_run(model, opt, pack, rng, dev, v, receipt, a, out):
     import numpy as np
-    queries = [q for binding in v['blind'].values()
-               for q in torch.load(receipt.parent / binding['path'], map_location='cpu', weights_only=True)]
+    queries = torch.load(checked(receipt.parent, v['blind']['dev']), map_location='cpu', weights_only=True)
     require(queries, 'empty ranking workload')
     large = stress_batch(pack)
     times, ranking = [], []
@@ -586,16 +694,17 @@ def probe_run(model, opt, pack, rng, dev, v, receipt, a, out):
     model.to('cpu').eval()
     shuffled = list(queries)
     rng.shuffle(shuffled)
-    with (out/'rank_timing.jsonl').open('x', buffering=1) as log:
+    with tempfile.TemporaryFile(mode='w+', dir=out, buffering=1) as log:
         while time.monotonic() - start < 300:
             q = shuffled[len(ranking) % len(shuffled)]
             tick = time.monotonic()
             payload = json.dumps(rank_record(model, q, 'cpu'), allow_nan=False)
-            log.write(' ' * len(payload) + '\n')
+            log.seek(0)
+            log.write(payload + '\n')
             ranking.append(time.monotonic() - tick)
     require(times and ranking and peak, 'incomplete training/ranking/NVML probe')
     p95 = float(np.quantile(times, .95))
-    rank_seconds = len(queries) * float(np.quantile(ranking, .95))
+    rank_seconds = sum(v['blind_counts'].values()) * float(np.quantile(ranking, .95))
     passed = (CONFIG['steps'] * p95 <= 6000 and rank_seconds <= 900 and peak <= a['peak_mib'] and
               min_free >= a['other_reserved_mib'] + a['headroom_mib'])
     write(out/'probe.json', {'schema': 'own_graph_probe_v1', 'pass': passed, 'verified_sha256': sha(receipt),
@@ -652,28 +761,35 @@ def rank_fixture(path, out, split='dev'):
     freeze_rank(DualEncoder(), queries, path, split, out, 'cpu', dict(fixture_seed=CONFIG['seed']))
 
 
-def rank(path, verified_path, trained_path, split, out):
-    m, v = verified(path, verified_path)
-    require(m['purpose'] == 'production', 'production rank requires production data')
+def last_checkpoint(verified_path, trained_path):
     tr = read(trained_path)
     require(tr['schema'] == 'own_graph_trained_v1' and tr['config'] == CONFIG and tr['steps'] == CONFIG['steps']
             and tr['checkpoint']['path'] == 'final.pt' and tr['verified_sha256'] == sha(verified_path),
             'rank requires matching last-step training receipt')
+    return checked(trained_path.parent, tr['checkpoint'])
+
+
+def rank(path, verified_path, trained_path, split, out):
+    m, v = verified(path, verified_path)
+    require(m['purpose'] == 'production', 'production rank requires production data')
+    checkpoint = last_checkpoint(verified_path, trained_path)
     checked(path.parent, m['queries'][split])
     checked(path.parent, m['baseline_candidates'][split])
     qp = checked(verified_path.parent, v['blind'][split])
-    checkpoint = checked(trained_path.parent, tr['checkpoint'])
     model = DualEncoder()
     model.load_state_dict(torch.load(checkpoint, weights_only=True, map_location='cpu'))
     queries = torch.load(qp, weights_only=True, map_location='cpu')
-    freeze_rank(model, queries, path, split, out, 'cpu', dict(verified_sha256=sha(verified_path),
-                trained_sha256=sha(trained_path), checkpoint_sha256=sha(checkpoint)))
+    bindings = {name: dict(path=os.path.relpath(p, out), sha256=sha(p))
+                for name, p in [('verified_receipt', verified_path), ('trained_receipt', trained_path)]}
+    freeze_rank(model, queries, path, split, out, 'cpu', dict(**bindings, checkpoint_sha256=sha(checkpoint)))
 
 
 def centered_correlation(groups, comparator):
     """Ranks centered within formula. Each structure, query and usable group has equal weight at its level."""
     import numpy as np
-    from scipy.stats import rankdata
+    def rankdata(values):
+        _, inverse, counts = np.unique(values, return_inverse=True, return_counts=True)
+        return (np.cumsum(counts) - (counts - 1) / 2)[inverse]
     counts = Counter(dict(effective=0, singleton=0, constant=0, missing=0))
     moments = []
     for queries in groups.values():
@@ -729,6 +845,17 @@ def score(path, out, split):
     require(r['schema'] == 'own_graph_ranked_v1' and r['purpose'] == m['purpose'] and r['split'] == split
             and r['manifest_sha256'] == sha(path) and r['code_sha256'] == sha(SOURCE) and
             r['query_sha256'] == m['queries'][split]['sha256'], 'ranking is not frozen for this manifest')
+    if m['purpose'] == 'production':
+        require({'verified_receipt', 'trained_receipt', 'checkpoint_sha256'} <= r.keys(),
+                'missing production training receipts')
+        verified_path = checked(out, r['verified_receipt'])
+        _, v = verified(path, verified_path)
+        checkpoint = last_checkpoint(verified_path, checked(out, r['trained_receipt']))
+        require(sha(checkpoint) == r['checkpoint_sha256'], 'ranking checkpoint differs from training receipt')
+        cache = torch.load(checked(verified_path.parent, v['blind'][split]), weights_only=True, map_location='cpu')
+        sources = {q['query_id']: (q['row_ids'], q['row_sources']) for q in cache}
+    else:
+        require(r.get('fixture_seed') == CONFIG['seed'], 'missing fixture provenance')
     records = jsonlines(checked(out, r['rankings']))
     queries = blind_queries(m, path.parent, split)
     require(len(records) == len(queries), 'candidate query count changed')
@@ -738,8 +865,14 @@ def score(path, out, split):
         require(result['query_id'] == q['query_id'] and result['row_ids'] == [s['row_id'] for s in q['spectra']]
                 and result['baseline_keys'] == keys and result['ranked_keys'] == permute(keys, formulas, result['scores']),
                 'candidate permutation or physical query identity changed')
+        if m['purpose'] == 'production':
+            require(sources[q['query_id']] == (result['row_ids'], result['row_sources']),
+                    'ranked physical sources differ from verified cache')
         by_id[q['query_id']] = q, result
     # First and only label open. The manifest exposes only the independently frozen development-label binding.
+    if m['purpose'] == 'production':
+        write(verified_path.parent/'DEV_LABEL_OPEN.json', dict(manifest_sha256=sha(path),
+              ranked_sha256=sha(out/'RANKED.json'), labels_sha256=m['dev_labels']['sha256']))
     labels = jsonlines(checked(path.parent, m['dev_labels']))
     require(len(labels) == len(queries) and {l['query_id'] for l in labels} == set(by_id), 'dev label ids mismatch')
     grouped = defaultdict(lambda: defaultdict(list))
@@ -775,6 +908,7 @@ def score(path, out, split):
     return dict(split='dev', purpose=m['purpose'], queries=len(queries), rankings_sha256=r['rankings']['sha256'],
                 labels_sha256=m['dev_labels']['sha256'], without_candidates=sum(not q['candidates'] for q in queries),
                 arms={arm: arm_metrics(rows) for arm, rows in grouped.items()}, correlations=diagnostics,
+                correlation_gate=all(d['rho'] is not None and abs(d['rho']) <= .80 for d in diagnostics.values()),
                 independence='unverified')
 
 
