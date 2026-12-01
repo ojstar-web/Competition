@@ -17,6 +17,8 @@ import subprocess
 import sys
 import time
 import tempfile
+from types import ModuleType
+from uuid import UUID
 
 import torch
 from torch import nn
@@ -38,6 +40,21 @@ EXTRA_CHARGES = {'[M+Na2]2+': 2, '[M+C2H3NNa]+': 1, '[3M+Ca]2+': 2}
 ADDUCT_VOCAB = (*chem.ADDUCT_LIST, *EXTRA_CHARGES)
 SPEC_FIELDS = {'precursor_mz', 'charge', 'adduct', 'ce_value', 'ce_unit', 'mz', 'intensity'}
 BIND = ('row_id', 'smiles', 'score_key', 'identity_group', 'component_id', 'source', 'fold', 'split')
+
+# Independent publications. No real protocol or development-label release has been enrolled.
+# Keys are absolute manifest paths. Fixture tests install synthetic pins in process only.
+BLIND_RELEASES = {}
+DEV_RELEASES = {}
+SCOPE = 'prospective_exploratory_historical_exposure_unknown'
+DECISION = 'GO_EXPLORATORY_CPU_PREPARE'
+PREP = ROOT/'outputs/own_graph_prep_20261202_01'
+NEGATIVE_SHA = 'bdde21cee96e3dbfc777069c907fd867b3b7273cf2a4657d2b5830df28b5f4f8'
+GENERATOR = ROOT/'outputs/ruler_v2_20261123_01/generate_candidates_v2.py'
+GENERATOR_SHA = 'f0d40d393e4311c7d49cbd3b7f2320b69f21d9d68c6996b1e07dfbe3cbda267e'
+POLICY = ROOT/'outputs/candidate_fusion_20261119_01/evaluate.py'
+POLICY_SHA = 'a4d38eb18d2721c5c4aa1f64b28395bb52eac1a6819dc99e2788d69f8d5a2b8b'
+STATS = ROOT.parent/'records/task-inbox/casmi-gold-20261202-prospective/MAIN_eval_stats.py'
+STATS_SHA = '45d9d7531904a13334bd733846a2a974219a355e0cddebbdb3884c854723c038'
 
 
 def require(condition, message):
@@ -78,26 +95,75 @@ def jsonlines(path):
         return [json.loads(line) for line in f]
 
 
+def bound_bytes(path, digest):
+    data = Path(path).read_bytes()
+    require(hashlib.sha256(data).hexdigest() == digest, f'SHA mismatch: {path}')
+    return data
+
+
+def frozen_module(path, digest):
+    module = ModuleType(path.stem)
+    module.__file__ = str(path)
+    exec(compile(bound_bytes(path, digest), str(path), 'exec'), module.__dict__)
+    return module
+
+
 def manifest(path):
-    m = read(path)
-    require(m.get('status') == 'CPU_READY', f"CPU_READY manifest required, received {m.get('status')!r}")
-    require(m.get('schema') == 'own_graph_v1' and m['purpose'] in ('fixture', 'production'),
-            'unknown manifest schema or purpose')
+    pin = BLIND_RELEASES.get(path.absolute())
+    require(pin is not None, 'NO_GO: no independent blind preparation receipt for manifest')
+    digest, receipt, receipt_sha = pin
+    m = json.loads(bound_bytes(path, digest))
+    require(m.get('status') == 'CPU_READY', 'CPU_READY manifest required')
+    require(m.get('schema') == 'own_graph_v2' and m.get('purpose') in ('fixture', 'production'),
+            'legacy or unknown manifest schema')
+    fields = {'schema', 'status', 'purpose', 'protocol', 'validation_scope', 'decision',
+              'global_fresh_certified', 'historical_exposure', 'train_data', 'train_rows', 'allocation',
+              'queries', 'baseline_candidates', 'generation', 'dev_comparators'}
+    if m['purpose'] == 'fixture':
+        fields.add('dev_labels')
+    require(set(m) <= fields, 'unexpected blind manifest fields')
+    publication = json.loads(bound_bytes(receipt, receipt_sha))
+    check_native_prep(m, publication)
+    require(publication['manifest_sha256'] == digest and publication['purpose'] == m['purpose']
+            and publication['authority_sha256'] == AUTHORITY_SHA
+            and publication['train_rows_sha256'] == m['train_rows']['sha256']
+            and publication['allocation_sha256'] == m['allocation']['sha256']
+            and publication['component_basis'] == 'full_identity_graph_including_intermediate_nodes'
+            and publication['excluded_mapped_history'] is True
+            and publication['split_intersections'] == {'train_dev': 0, 'train_lockedtest': 0, 'dev_lockedtest': 0}
+            and all(type(v) is int for v in publication['split_intersections'].values()),
+            'independent component or manifest binding mismatch')
+    if m['purpose'] == 'production':
+        require(publication['cohort_components'] == {'dev': {'ood': 128, 'control': 128},
+                'lockedtest': {'ood': 512, 'control': 512}} and set(m['queries']) == {'dev', 'lockedtest'},
+                'incomplete production cohorts')
     return m
 
 
-def check_native_prep(m, root):
-    if m['purpose'] == 'production':
-        require('native_prep' in m, 'missing native prep binding')
-        path = checked(root, m['native_prep'])
-        native = read(path)
-        require(native['status'] == 'CPU_READY' and native['decision'] != 'NO_GO',
-                'native prep manifest has not cleared the fresh split')
-        ready_sha = native['artifacts']['CPU_READY.json']['sha256']
-        ready = read(checked(path.parent, dict(path='CPU_READY.json', sha256=ready_sha)))
-        require(ready['status'] == 'CPU_READY' and ready['decision'] != 'NO_GO'
-                and ready['fresh_split_ready'] is True and ready['training_candidates_ready'] is True,
-                'native prep readiness receipt incomplete')
+def check_native_prep(m, publication):
+    for record in (m, publication):
+        require(record.get('protocol') == 'exploratory_v2' and record.get('validation_scope') == SCOPE
+                and record.get('status') == 'CPU_READY' and record.get('decision') == DECISION
+                and record.get('global_fresh_certified') is False and record.get('historical_exposure') == 'unknown'
+                and 'historical_sources_complete' not in record and 'fresh_split_ready' not in record,
+                'native prep decision/scope did not authorize exploratory CPU prepare')
+
+
+def allocation_rows(root, m):
+    by_row, owners, query_groups = {}, {}, {}
+    for r in jsonlines(checked(root, m['allocation'])):
+        require(set(r) == {'row_id', 'component_id', 'query_id', 'split'}, 'unexpected blind allocation fields')
+        row, component, qid, split = (r[k] for k in ('row_id', 'component_id', 'query_id', 'split'))
+        require(isinstance(component, str) and str(UUID(component)) == component and UUID(component).version == 4,
+                'component must be an independently assigned UUID4')
+        require(type(row) is int and row >= 0 and row not in by_row and split in ('train', 'dev', 'lockedtest')
+                and (qid is None if split == 'train' else type(qid) is int), 'invalid physical allocation')
+        require(owners.setdefault(component, split) == split, 'component crosses splits')
+        if qid is not None:
+            require(query_groups.setdefault(qid, (component, split)) == (component, split),
+                    'ambiguous blind query allocation')
+        by_row[row] = (component, qid, split)
+    return by_row
 
 
 @lru_cache(maxsize=32768)
@@ -116,40 +182,20 @@ def molecule(smiles):
     return key, rdMolDescriptors.CalcMolFormula(mol), mol
 
 
-def identity_token(field, value):
-    return hashlib.sha256(f'{field}:{value}'.encode()).hexdigest()
-
-
-def identity_pair(row):
-    if 'score_key_token' in row:
-        pair = row['score_key_token'], row['identity_group_token']
-        require(all(re.fullmatch('[0-9a-f]{64}', v) for v in pair), 'invalid opaque identity')
-        return pair
-    require(re.fullmatch('[A-Z]{14}', row['score_key']) and type(row['identity_group']) is int,
-            'invalid score_key or identity_group')
-    return tuple(identity_token(f, row[f]) for f in ('score_key', 'identity_group'))
-
-
 def check_isolation(rows):
-    owners = {}
-    components = {}
+    owners, components = {}, {}
     for r in rows:
-        split, component = r['split'], r['component_id']
-        require(split in ('train', 'dev', 'lockedtest', 'history') and
-                isinstance(component, str) and component, 'invalid split or component')
-        for field, value in zip(('score_key', 'identity_group', 'component_id'), (*identity_pair(r), component)):
-            token = field, value
-            require(owners.setdefault(token, split) == split, f'cross-split identity: {field}')
-            require(components.setdefault(token, component) == component, 'fragmented identity component')
+        require(set(r) == set(BIND) and re.fullmatch('[A-Z]{14}', r['score_key'])
+                and type(r['identity_group']) is int, 'invalid training identity')
+        for field in ('score_key', 'identity_group', 'component_id'):
+            token = field, r[field]
+            require(owners.setdefault(token, r['split']) == r['split'], f'cross-split identity: {field}')
+            require(components.setdefault(token, r['component_id']) == r['component_id'], 'fragmented identity')
 
 
-def mine_negatives(rows):
-    from rdkit import DataStructs
-    from rdkit.Chem import rdFingerprintGenerator
-
+def training_members(rows):
     check_isolation(rows)
-    family, owner, fingerprints = defaultdict(dict), {}, {}
-    generator = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
+    members = {}
     seen, counts = set(), Counter()
     for r in rows:
         require(set(r) == set(BIND), 'unexpected training identity or supervision fields')
@@ -163,26 +209,66 @@ def mine_negatives(rows):
         comp = r['component_id']
         counts[comp] += 1
         require(counts[comp] <= 4 and len(counts) <= 8192, 'training identity cap exceeded')
-        owner[key] = comp
-        if key not in fingerprints:
-            fingerprints[key] = generator.GetFingerprint(mol)
-            family[formula][key] = comp
+        entry = (r['identity_group'], comp, formula, mol)
+        require(key not in members or members[key][:3] == entry[:3], 'ambiguous training identity')
+        members[key] = entry
+    return members
+
+
+def mine_negatives(rows):
+    # Fixture builder. Production consumes the independently frozen ranked pairs.
+    from rdkit import DataStructs
+    from rdkit.Chem import rdFingerprintGenerator
+    generator = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
+    members = training_members(rows)
+    family = defaultdict(list)
+    for key, (_, _, formula, mol) in members.items():
+        family[formula].append((key, generator.GetFingerprint(mol)))
     result = {}
-    for members in family.values():
-        keys = sorted(members)
-        fps = [fingerprints[k] for k in keys]
-        for key in keys:
-            similarities = DataStructs.BulkTanimotoSimilarity(fingerprints[key], fps)
-            used, hard = {owner[key]}, []
-            for _, k in sorted(zip(similarities, keys), key=lambda pair: (-pair[0], pair[1])):
-                if owner[k] not in used:
-                    used.add(owner[k])
+    for family_members in family.values():
+        keys, fps = zip(*family_members)
+        for key, fp in family_members:
+            sims = DataStructs.BulkTanimotoSimilarity(fp, fps)
+            used, hard = {members[key][1]}, []
+            for _, k in sorted(zip(sims, keys), key=lambda pair: (-pair[0], members[pair[1]][0])):
+                component = members[k][1]
+                if component not in used:
+                    used.add(component)
                     hard.append(k)
                     if len(hard) == 7:
                         break
             if len(hard) >= 2:
                 result[key] = hard
     return result
+
+
+def frozen_negatives(rows):
+    return frozen_pair_keys(training_members(rows))
+
+
+def frozen_pair_keys(members):
+    import pyarrow.parquet as pq
+    path = checked(PREP, dict(path='train_negatives.parquet', sha256=NEGATIVE_SHA))
+    pairs = pq.read_table(path, use_threads=False).to_pylist()
+    require(len(pairs) == 44112 and len(members) == 8192, 'frozen training counts differ')
+    result = defaultdict(list)
+    order = {}
+    for pair in pairs:
+        key, neg = pair['anchor_scorekey'], pair['negative_scorekey']
+        group, comp, formula, _ = members[key]
+        other, other_comp, other_formula, _ = members[neg]
+        ranked = result[key]
+        position = (-pair['tanimoto'], other)
+        require((group, other) == (pair['anchor_group'], pair['negative_group'])
+                and formula == other_formula == pair['formula'] and comp != other_comp
+                and all(members[k][1] != other_comp for k in ranked)
+                and pair['rank'] == len(ranked)+1 and (not ranked or order[key] < position),
+                'frozen negative pair inconsistent with selected training identities')
+        ranked.append(neg)
+        order[key] = position
+    require(set(result) == set(members) and all(2 <= len(v) <= 7 for v in result.values()),
+            'incomplete frozen anchors')
+    return dict(result)
 
 
 def signed_charge(adduct):
@@ -388,7 +474,7 @@ def training_spectra(path, rows):
 
 
 def blind_provenance(path, queries, allocation):
-    ids = {str(q['query_id']): [s['row_id'] for s in q['spectra']] for q in queries}
+    ids = {str(q['query_id']): sorted(s['row_id'] for s in q['spectra']) for q in queries}
     require(ids == allocation, 'physical query allocation differs from isolation audit')
     by_row = {s['row_id']: s for q in queries for s in q['spectra']}
     sources = {}
@@ -413,6 +499,26 @@ def data_path(m, root):
     return path
 
 
+def validate_features(path, queries):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    schema = pa.schema([('ionization_mode', pa.string()), ('adduct', pa.string()), ('precursor_mz', pa.float64()),
+                        ('collision_energy_ev', pa.list_(pa.float64())), ('ms2_mzs', pa.list_(pa.float64())),
+                        ('ms2_normalized_intensities', pa.list_(pa.float64())),
+                        ('query_id', pa.int64()), ('physical_row', pa.int64())])
+    require(pq.read_schema(path).equals(schema), 'unexpected measured feature schema')
+    rows = pq.read_table(path, use_threads=False).to_pylist()
+    measured = {(q['query_id'], s['row_id']): s for q in queries for s in q['spectra']}
+    require(len(rows) == len(measured) and {(r['query_id'], r['physical_row']) for r in rows} == set(measured),
+            'physical generator feature allocation mismatch')
+    for r in rows:
+        spec = measured[r['query_id'], r['physical_row']]
+        require(r['ionization_mode'] == ('positive' if spec['charge'] > 0 else 'negative')
+                and (r['adduct'], r['precursor_mz'], r['ms2_mzs'], r['ms2_normalized_intensities'])
+                == (spec['adduct'], spec['precursor_mz'], spec['mz'], spec['intensity']),
+                'physical generator feature values mismatch')
+
+
 def blind_queries(m, root, split):
     queries = jsonlines(checked(root, m['queries'][split]))
     seen, seen_rows = set(), set()
@@ -426,32 +532,36 @@ def blind_queries(m, root, split):
                     and s['row_id'] >= 0 and s['row_id'] not in seen_rows, 'invalid blind physical row')
             seen_rows.add(s['row_id'])
         candidate_fields(q['candidates'])
-    if m['purpose'] == 'production':
-        from importlib.util import module_from_spec, spec_from_file_location
-        spec = spec_from_file_location('own_frozen_policy', ROOT/'outputs/candidate_fusion_20261119_01/evaluate.py')
-        policy = module_from_spec(spec)
-        spec.loader.exec_module(policy)
+    if m['purpose'] == 'production' or 'generation' in m:
         source = jsonlines(checked(root, m['baseline_candidates'][split]))
         generation = read(checked(root, m['generation'][split]))
-        require(generation['candidate_sha256'] == m['baseline_candidates'][split]['sha256']
-                and generation['labels_opened'] is False and generation['fold'] == 'fold1',
-                'candidate generation receipt mismatch')
-        if split == 'history':
-            require(generation['candidate_sha256'] == 'adb9df88208996752ab1a07f80a42c689ff6dd467d43fd83761e53827d18a3c6',
-                    'historical candidates changed')
-        else:
-            require(generation['ruler2_pool'] and generation['ood_removal_verified'] is True and
-                    all(r['pool_ppm'] == 10 for r in source), 'expected explicit OOD pool and 10 ppm')
-            pool = (root / generation['ruler2_pool']).resolve()
-            audit = read(checked(root, generation['pool_audit']))
-            require(audit['split'] == split and audit['queries_sha256'] == m['queries'][split]['sha256']
-                    and audit['query_ids'] == [q['query_id'] for q in queries] and audit['excluded_ood_overlap'] == 0,
-                    'split pool receipt differs from measured queries or OOD membership')
-            require(set(audit['files']) == {'pool_meta.parquet', 'pool_fp.npy', 'fp_bits.npy'},
-                    'incomplete reduced pool')
-            for name, binding in audit['files'].items():
-                require(binding['path'] == name, 'wrong reduced pool filename')
-                checked(pool, binding)
+        cfg = read(checked(root, generation['run_config']))
+        features = checked(root, cfg['feature_table'])
+        adapter = checked(root, cfg['effective_generator'])
+        require(generation['completed'] is True and generation['labels_opened'] is False
+                and generation['fold'] == 'fold1' and generation['split'] == cfg['split'] == split
+                and generation['candidate_sha256'] == m['baseline_candidates'][split]['sha256']
+                and generation['queries_sha256'] == m['queries'][split]['sha256']
+                and generation['upstream_sha256'] == GENERATOR_SHA == sha(GENERATOR)
+                and generation['executed_generator_sha256'] == cfg['effective_generator']['sha256'] != GENERATOR_SHA
+                and adapter.is_file() and generation['policy_sha256'] == POLICY_SHA
+                and cfg['mass_window_ppm'] == 10 and cfg['fallback_30ppm'] is False
+                and cfg['policy'] == 'alternate2_1' and generation['skipped'] == []
+                and all(r['pool_ppm'] == 10 for r in source), 'candidate generation receipt/config mismatch')
+        validate_features(features, queries)
+        pool = root / cfg['ruler2_pool']
+        audit = read(checked(root, cfg['pool_audit']))
+        require(audit['split'] == split and audit['queries_sha256'] == generation['queries_sha256']
+                and audit['feature_sha256'] == cfg['feature_table']['sha256']
+                and audit['query_ids'] == [q['query_id'] for q in queries] and audit['excluded_ood_overlap'] == 0,
+                'split pool receipt differs from measured queries or OOD membership')
+        require(set(audit['files']) == {'pool_meta.parquet', 'pool_fp.npy', 'fp_bits.npy'}, 'incomplete reduced pool')
+        for name, binding in audit['files'].items():
+            require(binding['path'] == name, 'wrong reduced pool filename')
+            checked(pool, binding)
+        require(len(source) == len(seen) and {r['query_id'] for r in source} == seen,
+                'candidate generator query mismatch; emit explicit empty results')
+        policy = frozen_module(POLICY, POLICY_SHA)
         original = {r['query_id']: policy.rank('alternate2_1', r) for r in source}
         sources = {}
         for r in source:
@@ -464,9 +574,6 @@ def blind_queries(m, root, split):
                 for key, _, origin in pool[2*i:2*i+2] + pc[i:i+1]:
                     origins.setdefault(key, origin)
             sources[r['query_id']] = origins
-        skipped = set(generation['skipped'])
-        require(len(original) == len(source) and not skipped.intersection(original)
-                and set(original) | skipped == seen, 'candidate generator query mismatch')
         for q in queries:
             qid = q['query_id']
             require(original.get(qid, []) == [c['score_key'] for c in q['candidates']] and
@@ -485,25 +592,22 @@ def packed_query(q):
 
 def prepare(path, out):
     m, root = manifest(path), path.parent
-    check_native_prep(m, root)
     rows = jsonlines(checked(root, m['train_rows']))
-    iso = jsonlines(checked(root, m['isolation']))
-    check_isolation(iso)
-    if m['purpose'] == 'production':
-        fields = {'score_key_token', 'identity_group_token', 'component_id', 'split', 'fold', 'arm', 'query_ids'}
-        require(all(set(r) == fields for r in iso), 'isolation inventory requires opaque identifiers')
-    inventory = {(*identity_pair(r), r['component_id'], r['split']) for r in iso}
-    require(all((*identity_pair(r), r['component_id'], 'train') in inventory for r in rows),
-            'training row missing from bound isolation inventory')
+    allocation = allocation_rows(root, m)
+    require({r['row_id']: r['component_id'] for r in rows}
+            == {i: c for i, (c, _, split) in allocation.items() if split == 'train'},
+            'training components differ from independent physical allocation')
+    require(set(m['queries']) == {split for _, _, split in allocation.values() if split != 'train'},
+            'blind partitions differ from allocation')
     table = data_path(m, root)
     if m['purpose'] == 'production':
         require(sha(table) == OFFICIAL_SHA, 'official physical train table SHA mismatch')
         require(sha(AUTHORITY) == AUTHORITY_SHA, 'official structure authority changed')
-        native_path = checked(root, m['native_prep'])
-        row_sha = read(native_path)['artifacts']['train_rows.parquet']['sha256']
-        check_native_membership(checked(native_path.parent, dict(path='train_rows.parquet', sha256=row_sha)), rows)
+        native = checked(PREP, dict(path='train_rows.parquet',
+                         sha256='b8601a8d458ce7670a61bf84db88d2c012983c533640813c6322595aefc4b3c3'))
+        check_native_membership(native, rows)
         verify_training_authority(rows, AUTHORITY)
-    negatives = mine_negatives(rows)
+    negatives = frozen_negatives(rows) if m['purpose'] == 'production' else mine_negatives(rows)
     spectra = training_spectra(table, rows)
     graphs = {}
     groups = defaultdict(list)
@@ -515,35 +619,28 @@ def prepare(path, out):
             groups[r['component_id']].append((r['row_id'], k))
     require(groups, 'no eligible anchor identities')
     if m['purpose'] == 'production':
-        audit = read(checked(root, m['isolation_audit']))
-        require(audit['historical_sources_complete'] is True and audit['all_components_verified'] is True
-                and audit['manifest_train_rows_sha256'] == m['train_rows']['sha256']
-                and audit['inventory_sha256'] == m['isolation']['sha256'], 'incomplete isolation audit')
-        for split, n in [('dev', 128), ('lockedtest', 512)]:
-            parts = [r for r in iso if r['split'] == split]
-            arms = {arm: {r['component_id'] for r in parts if r['arm'] == arm} for arm in ('control', 'ood')}
-            owners = {}
-            for r in parts:
-                require(r['query_ids'] and all(owners.setdefault(qid, r['component_id']) == r['component_id']
-                        for qid in r['query_ids']), 'ambiguous or missing query allocation')
-            require(all(r['fold'] == 1 and r['arm'] in arms for r in parts) and
-                    all(len(v) == n for v in arms.values()) and not arms['control'] & arms['ood'],
-                    f'invalid {split} cohort')
-        require(len(groups) >= CONFIG['batch'] and {'dev', 'lockedtest'} <= set(m['queries']),
-                'incomplete production training or blind cohorts')
+        for split, count in [('dev', 256), ('lockedtest', 1024)]:
+            require(len({c for c, _, part in allocation.values() if part == split}) == count,
+                    f'invalid {split} component count')
+        require(len(groups) >= CONFIG['batch'], 'incomplete production training cohorts')
     # Only label-free metadata and spectra enter these caches, including for the locked split.
     blind = {}
     seen_row_ids = set(spectra)
     for split in m['queries']:
-        require(split in ('dev', 'lockedtest', 'history'), 'unknown blind partition')
+        require(split in ('dev', 'lockedtest'), 'unknown blind partition')
         queries = blind_queries(m, root, split)
+        expected = {(i, qid) for i, (_, qid, part) in allocation.items() if part == split}
+        require(all(q['spectra'] for q in queries) and expected ==
+                {(s['row_id'], q['query_id']) for q in queries for s in q['spectra']},
+                'blind query rows differ from independent allocation')
         blind[split] = [packed_query(q) for q in queries]
         if m['purpose'] == 'production':
-            sources = blind_provenance(table, queries, audit['physical_rows'][split])
+            by_query = defaultdict(list)
+            for i, qid in sorted(expected):
+                by_query[str(qid)].append(i)
+            sources = blind_provenance(table, queries, by_query)
             for q in blind[split]:
                 q['row_sources'] = [sources[i] for i in q['row_ids']]
-            expected = {i for r in iso if r['split'] == split for i in r['query_ids']}
-            require(expected == {q['query_id'] for q in blind[split]}, 'incomplete blind query inventory')
         ids = {i for q in blind[split] for i in q['row_ids']}
         require(not ids & seen_row_ids, 'physical rows overlap between partitions')
         seen_row_ids.update(ids)
@@ -566,7 +663,6 @@ def verified(path, receipt):
     require(v['schema'] == 'own_graph_verified_v1' and v['manifest_sha256'] == sha(path)
             and v['config'] == CONFIG and v['code_sha256'] == sha(SOURCE) and v['purpose'] == m['purpose'],
             'verified receipt differs from manifest/config/code')
-    check_native_prep(m, path.parent)
     return m, v
 
 
@@ -583,7 +679,7 @@ def training_gate(path, receipt, approval, mode):
             'GPU resource approval invalid, stale or not scoped to this run')
     data_path(m, path.parent)
     require(sha(AUTHORITY) == AUTHORITY_SHA, 'official structure authority changed')
-    for field in ('isolation', 'train_rows', 'isolation_audit'):
+    for field in ('allocation', 'train_rows'):
         checked(path.parent, m[field])
     for split in m['queries']:
         checked(path.parent, m['queries'][split])
@@ -593,10 +689,7 @@ def training_gate(path, receipt, approval, mode):
     for b in v['blind'].values():
         checked(receipt.parent, b)
     if mode == 'train':
-        probe = read(checked(approval.parent, a['probe']))
-        require(probe['schema'] == 'own_graph_probe_v1' and probe['pass'] is True and
-                probe['verified_sha256'] == sha(receipt) and probe['gpu_uuid'] == a['gpu_uuid'] and
-                probe['peak_process_mib'] <= a['peak_mib'], 'probe does not support this training allocation')
+        raise ValueError('NO_GO: sampled resource probe cannot authorize a production training budget')
     return v, a
 
 
@@ -618,13 +711,29 @@ def training_batch(pack, rng, stress=None):
 
 
 def stress_batch(pack):
-    def size(pair):
-        _, key = pair
-        keys = [key, *pack['negatives'][key]]
-        return len(keys), sum(len(pack['graphs'][k][0]) for k in keys)
-    largest = sorted((max(rows, key=size) for rows in pack['groups'].values()), key=size, reverse=True)
-    require(size(largest[0])[0] == 8, 'probe needs anchors with seven hard negatives')
-    return largest[:CONFIG['batch']]
+    sizes = {key: len(g[0]) + len(g[2]) for key, g in pack['graphs'].items()}
+    choices = {}
+    for group, rows in pack['groups'].items():
+        longest = {}
+        for row, key in rows:
+            peaks = len(pack['spectra'][row][0])
+            if key not in longest or peaks > longest[key][0]:
+                longest[key] = (peaks, row)
+        choices[group] = [(row, key, peaks, {key, *pack['negatives'][key]})
+                          for key, (peaks, row) in longest.items()]
+    require(len(choices) >= CONFIG['batch'], 'incomplete component stress batch')
+    seen, selected = set(), []
+    while len(selected) < CONFIG['batch']:
+        # Include the longest padded spectrum, then maximize additional atom/bond work.
+        def pressure(entry):
+            _, (_, _, peaks, keys) = entry
+            cost = sum(sizes[k] for k in keys if k not in seen)
+            return (cost, peaks) if selected else (peaks, cost)
+        group, (row, key, _, keys) = max(((g, x) for g, xs in choices.items() for x in xs), key=pressure)
+        selected.append((row, key))
+        seen.update(keys)
+        del choices[group]
+    return selected
 
 
 def step(model, optimizer, pack, rng, device, stress=None):
@@ -669,51 +778,77 @@ def free_memory(uuid):
     raise ValueError('approved GPU UUID not visible to NVML')
 
 
+def probe_partition(model, root, binding, count, out):
+    tick = time.monotonic()
+    queries = torch.load(checked(root, binding), map_location='cpu', weights_only=True)
+    require(len(queries) == count and count > 0, 'incomplete blind probe partition')
+    load_seconds = time.monotonic() - tick
+    work = [(len(q['keys']), len(q['spectra']) * max(len(s[0]) for s in q['spectra']),
+             sum(len(g[0]) + len(g[2]) for g in q['graphs'])) for q in queries]
+    chosen = set()
+    for axis in range(3):
+        order = sorted(range(count), key=lambda i: work[i][axis])
+        chosen.update(order[(count-1)*j//4] for j in range(5))
+    sampled, times = {}, []
+    for i in sorted(chosen):
+        begin = time.monotonic()
+        sampled[i] = rank_record(model, queries[i], 'cpu')
+        times.append(time.monotonic() - begin)
+    # Exercise whole-partition sequential JSON I/O. Unsampled scores are size proxies only.
+    begin = time.monotonic()
+    with tempfile.TemporaryFile(mode='w+', dir=out) as log:
+        for i, q in enumerate(queries):
+            record = sampled.get(i)
+            if record is None:
+                record = dict(query_id=q['query_id'], row_ids=q['row_ids'], baseline_keys=q['keys'],
+                              ranked_keys=q['keys'], scores=[-0.12345678901234568]*len(q['keys']))
+                if 'row_sources' in q:
+                    record['row_sources'] = q['row_sources']
+            log.write(json.dumps(record, allow_nan=False) + '\n')
+        log.flush()
+        os.fsync(log.fileno())
+        written = log.tell()
+    elapsed = time.monotonic() - tick
+    return dict(queries=count, rows_written=count, written_bytes=written, load_seconds=load_seconds,
+                sequential_write_seconds=time.monotonic()-begin, sample_query_ids=[queries[i]['query_id'] for i in sorted(chosen)],
+                sampled_seconds=times, workload_maxima=[max(v[j] for v in work) for j in range(3)],
+                projected_seconds=elapsed + (count-len(chosen))*max(times))
+
+
 def probe_run(model, opt, pack, rng, dev, v, receipt, a, out):
     import numpy as np
-    queries = torch.load(checked(receipt.parent, v['blind']['dev']), map_location='cpu', weights_only=True)
-    require(queries, 'empty ranking workload')
-    large = stress_batch(pack)
-    times, ranking = [], []
-    peak, min_free = 0, free_memory(a['gpu_uuid'])
+    require(set(v['blind']) == set(v['blind_counts']) == {'dev', 'lockedtest'}, 'both blind partitions required')
     start = time.monotonic()
-    def observe():
-        nonlocal peak, min_free
-        for row in smi('pid,used_gpu_memory,gpu_uuid', 'compute-apps'):
-            pid, used, uuid = map(str.strip, row.split(','))
-            if pid == str(os.getpid()) and uuid == a['gpu_uuid']:
-                peak = max(peak, int(used))
-        min_free = min(min_free, free_memory(a['gpu_uuid']))
+    large = stress_batch(pack)
+    times = []
+    peak, min_free = 0, free_memory(a['gpu_uuid'])
+    torch.cuda.reset_peak_memory_stats(dev)
     while time.monotonic() - start < 240:
         tick = time.monotonic()
         step(model, opt, pack, rng, dev, large if len(times) % 2 == 0 else None)
         torch.cuda.synchronize(dev)
         times.append(time.monotonic() - tick)
-        observe()
-    # The production ranking command runs on CPU. Measure that exact device and output encoding.
+        for row in smi('pid,used_gpu_memory,gpu_uuid', 'compute-apps'):
+            pid, used, uuid = map(str.strip, row.split(','))
+            if pid == str(os.getpid()) and uuid == a['gpu_uuid']:
+                peak = max(peak, int(used))
+        min_free = min(min_free, free_memory(a['gpu_uuid']))
+    require(times and peak, 'incomplete training/NVML probe')
+    allocated = torch.cuda.max_memory_allocated(dev)
+    reserved = torch.cuda.max_memory_reserved(dev)
     model.to('cpu').eval()
-    shuffled = list(queries)
-    rng.shuffle(shuffled)
-    with tempfile.TemporaryFile(mode='w+', dir=out, buffering=1) as log:
-        while time.monotonic() - start < 300:
-            q = shuffled[len(ranking) % len(shuffled)]
-            tick = time.monotonic()
-            payload = json.dumps(rank_record(model, q, 'cpu'), allow_nan=False)
-            log.seek(0)
-            log.write(payload + '\n')
-            ranking.append(time.monotonic() - tick)
-    require(times and ranking and peak, 'incomplete training/ranking/NVML probe')
-    p95 = float(np.quantile(times, .95))
-    rank_seconds = sum(v['blind_counts'].values()) * float(np.quantile(ranking, .95))
-    passed = (CONFIG['steps'] * p95 <= 6000 and rank_seconds <= 900 and peak <= a['peak_mib'] and
-              min_free >= a['other_reserved_mib'] + a['headroom_mib'])
-    write(out/'probe.json', {'schema': 'own_graph_probe_v1', 'pass': passed, 'verified_sha256': sha(receipt),
-          'gpu_uuid': a['gpu_uuid'], 'peak_process_mib': peak, 'minimum_free_mib': min_free,
-          'other_reserved_mib': a['other_reserved_mib'], 'headroom_mib': a['headroom_mib'],
-          'steps': len(times), 'step_seconds_p95': p95, 'rank_samples': len(ranking),
-          'rank_device': 'cpu', 'rank_queries_per_second': len(ranking)/sum(ranking), 'rank_projected_seconds': rank_seconds,
-          'elapsed_seconds': time.monotonic() - start})
-    require(passed, 'probe did not pass resource/time thresholds')
+    ranking = {split: probe_partition(model, receipt.parent, v['blind'][split], v['blind_counts'][split], out)
+               for split in ('dev', 'lockedtest')}
+    write(out/'probe.json', dict(schema='own_graph_probe_v2', **{'pass': False},
+          decision='NO_GO_BUDGET_UNVERIFIED', verified_sha256=sha(receipt), gpu_uuid=a['gpu_uuid'],
+          nvml_post_step_sample_max_mib=peak, torch_peak_allocated_bytes=allocated, torch_peak_reserved_bytes=reserved,
+          minimum_sampled_free_mib=min_free, approved_peak_mib=a['peak_mib'], other_reserved_mib=a['other_reserved_mib'],
+          headroom_mib=a['headroom_mib'], steps=len(times), step_seconds_p95=float(np.quantile(times, .95)),
+          rank_device='cpu', partitions=ranking, elapsed_seconds=time.monotonic()-start,
+          limits='NVML post-step samples may miss process peaks. Torch tracks its allocator only. '
+                 'Selected workloads and output size proxies cannot certify full runtime or memory.',
+          required_outer_timeout_seconds=dict(probe=300, training=6000, combined_rank=900)))
+    raise ValueError('NO_GO: sample cannot certify production budgets')
 
 
 def train(path, receipt, approval, out, probe):
@@ -829,18 +964,38 @@ def centered_correlation(groups, comparator):
 
 def arm_metrics(records):
     import numpy as np
-    vals = np.asarray([np.mean(v, axis=0) for v in records.values()])
-    delta = vals[:, 0] - vals[:, 1]
-    rng = np.random.default_rng(CONFIG['seed'])
-    boot = [rng.choice(delta, size=len(delta), replace=True).mean() for _ in range(2000)]
+    stats = frozen_module(STATS, STATS_SHA)
+    vals = np.asarray([np.mean(records[group], axis=0) for group in sorted(records)])
+    weights = stats.multinomial_weights(len(vals), 20000, np.random.default_rng(CONFIG['seed']))
+    pairs = weights @ vals[:, :2] / len(vals)
     return dict(structures=len(vals), mrr25=float(vals[:, 0].mean()), baseline_mrr25=float(vals[:, 1].mean()),
-                recall25=float(vals[:, 2].mean()), delta=float(delta.mean()),
-                delta_ci95=np.quantile(boot, [.025, .975]).tolist())
+                recall25=float(vals[:, 2].mean()), delta=float((vals[:, 0] - vals[:, 1]).mean()),
+                mrr25_ci95=list(stats.percentile_ci(pairs[:, 0], .05)),
+                baseline_mrr25_ci95=list(stats.percentile_ci(pairs[:, 1], .05)),
+                delta_ci95=list(stats.percentile_ci(pairs[:, 0] - pairs[:, 1], .05)))
+
+
+def development_release(path, m):
+    digest = sha(path)
+    pin = DEV_RELEASES.get((path.absolute(), digest))
+    require(pin is not None, 'missing independent development release')
+    release = json.loads(bound_bytes(*pin))
+    require(release['scope'] == 'dev' and release['manifest_sha256'] == digest
+            and release['query_sha256'] == m['queries']['dev']['sha256']
+            and release['allocation_sha256'] == m['allocation']['sha256'], 'development release scope mismatch')
+    approved = Path(release['labels']['path'])
+    require(approved.is_absolute() and approved.resolve() == approved, 'development release path is not canonical')
+    if 'dev_labels' in m:
+        request = m['dev_labels']
+        require(path.parent.absolute()/request['path'] == approved and request['sha256'] == release['labels']['sha256'],
+                'development release target mismatch')
+    return approved, release['labels']['sha256']
 
 
 def score(path, out, split):
     require(split == 'dev', 'score is development-only; lockedtest stays closed')
     m = manifest(path)
+    label_path, label_sha = development_release(path, m)
     r = read(out/'RANKED.json')
     require(r['schema'] == 'own_graph_ranked_v1' and r['purpose'] == m['purpose'] and r['split'] == split
             and r['manifest_sha256'] == sha(path) and r['code_sha256'] == sha(SOURCE) and
@@ -869,26 +1024,21 @@ def score(path, out, split):
             require(sources[q['query_id']] == (result['row_ids'], result['row_sources']),
                     'ranked physical sources differ from verified cache')
         by_id[q['query_id']] = q, result
-    # First and only label open. The manifest exposes only the independently frozen development-label binding.
+    components = {qid: comp for comp, qid, part in allocation_rows(path.parent, m).values() if part == 'dev'}
+    require(set(by_id) == set(components), 'development allocation differs from rankings')
     if m['purpose'] == 'production':
         write(verified_path.parent/'DEV_LABEL_OPEN.json', dict(manifest_sha256=sha(path),
-              ranked_sha256=sha(out/'RANKED.json'), labels_sha256=m['dev_labels']['sha256']))
-    labels = jsonlines(checked(path.parent, m['dev_labels']))
+              ranked_sha256=sha(out/'RANKED.json'), labels_sha256=label_sha))
+    labels = [json.loads(line) for line in bound_bytes(label_path, label_sha).splitlines()]
     require(len(labels) == len(queries) and {l['query_id'] for l in labels} == set(by_id), 'dev label ids mismatch')
     grouped = defaultdict(lambda: defaultdict(list))
     comparisons = defaultdict(list)
-    if m['purpose'] == 'production':
-        iso = jsonlines(checked(path.parent, m['isolation']))
-        lab_binding = {(qid, r['arm'], r['identity_group_token'], r['score_key_token']): r['component_id']
-                       for r in iso if r['split'] == 'dev' for qid in r['query_ids']}
+    arms = {}
     for l in labels:
         q, result = by_id[l['query_id']]
-        truth, group, arm = l['truth_key'], l['identity_group'], l['arm']
-        require(arm in ('ood', 'control') and type(group) is int and re.fullmatch('[A-Z]{14}', truth),
-                'invalid development label')
-        if m['purpose'] == 'production':
-            group = lab_binding[(q['query_id'], arm, identity_token('identity_group', group),
-                                 identity_token('score_key', truth))]
+        truth, group, arm = l['truth_key'], components[l['query_id']], l['arm']
+        require(arm in ('ood', 'control') and arms.setdefault(group, arm) == arm and re.fullmatch('[A-Z]{14}', truth),
+                'invalid development arm or label')
         comparisons[group].append((q, result))
         def rr(keys):
             return 1/(1+keys.index(truth)) if truth in keys else 0.
@@ -906,7 +1056,7 @@ def score(path, out, split):
                 comp[qid] = row['scores']
         diagnostics[name] = centered_correlation(comparisons, comp)
     return dict(split='dev', purpose=m['purpose'], queries=len(queries), rankings_sha256=r['rankings']['sha256'],
-                labels_sha256=m['dev_labels']['sha256'], without_candidates=sum(not q['candidates'] for q in queries),
+                labels_sha256=label_sha, without_candidates=sum(not q['candidates'] for q in queries),
                 arms={arm: arm_metrics(rows) for arm, rows in grouped.items()}, correlations=diagnostics,
                 correlation_gate=all(d['rho'] is not None and abs(d['rho']) <= .80 for d in diagnostics.values()),
                 independence='unverified')
