@@ -311,8 +311,28 @@ def spectrum_fields(contract):
     return ION_FIELDS
 
 
+def validate_ion_numbers(s):
+    # JSON booleans compare equal to 0/1, including inside lists.
+    def finite_number(value):
+        return type(value) in (int, float) and math.isfinite(value)
+
+    require(finite_number(s['precursor_mz']), 'invalid precursor_mz')
+    require(type(s['charge']) is int, 'invalid charge')
+    require(s['ce_value'] is None or finite_number(s['ce_value']), 'invalid ce_value')
+    for name in ('mz', 'intensity', 'collision_energy_ev'):
+        values = s[name]
+        if name == 'collision_energy_ev' and values is None:
+            continue
+        require(isinstance(values, list) and all(finite_number(v) or v in WIRE_MISSING for v in values),
+                f'invalid {name} array')
+    for name in ('collision_energy_orig', 'collision_energy_orig_units'):
+        require(s[name] is None or isinstance(s[name], str), f'invalid {name}')
+
+
 def spectrum_features(s, contract=STRICT_CONTRACT):
     require(set(s) == spectrum_fields(contract), 'unexpected spectral fields')
+    if contract == ION_CONTRACT:
+        validate_ion_numbers(s)
     precursor, adduct = s['precursor_mz'], s['adduct']
     require(precursor is not None and math.isfinite(precursor) and precursor > 0, 'invalid precursor')
     if contract == ION_CONTRACT:
@@ -321,7 +341,7 @@ def spectrum_features(s, contract=STRICT_CONTRACT):
         require((s['ce_value'], s['ce_unit']) == selected_ce(s, wire=True), 'selected collision energy mismatch')
     else:
         charge = signed_charge(adduct)
-    require((contract == STRICT_CONTRACT or type(s['charge']) is int) and s['charge'] == charge, 'charge and adduct disagree')
+    require(s['charge'] == charge, 'charge and adduct disagree')
     require(len(s['mz']) == len(s['intensity']), 'unaligned peaks')
     pairs = zip(s['mz'], s['intensity'])
     if contract == ION_CONTRACT:
@@ -558,10 +578,10 @@ def blind_provenance(path, queries, allocation, contract=STRICT_CONTRACT):
     # The physical projection excludes structures, formula, identity and labels.
     for idx, raw in physical_rows(path, by_row, PHYSICAL):
         spec = {k: v for k, v in by_row[idx].items() if k != 'row_id'}
+        given = spectrum_features(spec, contract)
         if contract == ION_CONTRACT:
             require(all(spec[k] == v for k, v in raw_observation(raw).items()),
                     f'blind physical raw observation mismatch: {idx}')
-        given = spectrum_features(spec, contract)
         native = spectrum_features(native_spectrum(raw, contract), contract)
         require(all(torch.equal(a, b) for a, b in zip(given, native)), f'blind physical spectrum mismatch: {idx}')
         sources[idx] = raw['ingest_lib']
@@ -624,7 +644,45 @@ def historical_inputs(root, old, contract, split, receipts):
                 executed_generator_sha256=old['probe']['sha256']), files['measured']
 
 
-def bind_model_queries(m, root, split, queries, cfg):
+def verify_cpu_candidates(directory, receipt, released, baseline):
+    oid = receipt['query']['query_id']
+    names = [f'{kind}_{oid}.json' for kind in ('pool', 'raw', 'structures')]
+    hashes = receipt.get('files')
+    require(isinstance(hashes, dict) and set(hashes) == set(names), 'invalid CPU per-query files')
+    pool, raw, recovered = [json.loads(bound_bytes(directory / name, hashes[name])) for name in names]
+    require(all(type(record['query_id']) is int and record['query_id'] == oid for record in (pool, raw, recovered))
+            and recovered['raw_sha256'] == hashes[names[1]], 'CPU per-query output identity mismatch')
+    require(pool['a_top25'] == raw['a_top25'] == baseline['a_top25']
+            and pool['source_pids'] == raw['source_pids'] and raw['pubchem_shortlist'] == baseline['pubchem_shortlist'],
+            'CPU candidate lanes differ from release')
+    keys = raw['alternate2_1']
+    require(keys == [c['score_key'] for c in released] and type(receipt['positions']) is int
+            and len(keys) == receipt['positions'], 'CPU candidate order differs from release')
+    fused = {key: i for i, key in enumerate(keys, 1)}
+    rows = recovered['structures']
+    require(type(receipt['structures']) is int and receipt['structures'] == len(rows)
+            == len(raw['a_top25']) + len(raw['pubchem_shortlist']), 'CPU structure count mismatch')
+    structures = iter(rows)
+    by_source = {}
+    for source, lane, locations in [('pool', raw['a_top25'], raw['source_pids']),
+                                    ('pubchem', raw['pubchem_shortlist'], raw['pubchem_returned_smiles'])]:
+        for i, ((key, _, tag), location) in enumerate(zip(lane, locations, strict=True), 1):
+            row = next(structures)
+            require(tag == row['source'] == source and row['status'] == 'recovered'
+                    and type(row['source_rank']) is int and row['source_rank'] == i
+                    and (row['fused_rank'] is None or type(row['fused_rank']) is int)
+                    and row['fused_rank'] == fused.get(key) and row['recalculated_key'] == row['candidate_key'] == key,
+                    'CPU structure order or identity mismatch')
+            if source == 'pool':
+                require(row['locations'] == [['pool', location]], 'CPU pool candidate location mismatch')
+            else:
+                require(row['locations'] and row['smiles'] == location, 'CPU PubChem candidate location mismatch')
+            by_source.setdefault((key, source), row['smiles'])
+    require(all(by_source.get((c['score_key'], c['source'])) == c['smiles'] for c in released),
+            'CPU candidate projection differs from release')
+
+
+def bind_model_queries(m, root, split, queries, cfg, baseline):
     # The worker reads a native queries.json and measured.parquet. The release
     # query is a separate serialization, and may use an independent opaque ID.
     execution = m['candidate_execution'][split]
@@ -657,19 +715,25 @@ def bind_model_queries(m, root, split, queries, cfg):
             and sidecar['split'] == split, 'model sidecar schema mismatch')
 
     historical = {}
+    new_cpu = {}
     native_groups = {}
     receipts = execution['receipts']
     require(set(receipts) == {str(entry['query_id']) for entry in native},
             'missing per-query candidate execution receipt')
     for index, entry in enumerate(native):
-        require(set(entry) == {'query_id', 'draw_order', 'physical_rows'} and entry['draw_order'] == draw_offset + index
+        require(set(entry) == {'query_id', 'draw_order', 'physical_rows'} and type(entry['draw_order']) is int
+                and entry['draw_order'] == draw_offset + index
                 and type(entry['query_id']) is int and all(type(i) is int for i in entry['physical_rows']),
                 'invalid native candidate query')
-        receipt = read(checked(root, receipts[str(entry['query_id'])]))
-        require(receipt['query'] == entry and receipt['contract_sha256'] == execution['contract']['sha256']
+        binding = receipts[str(entry['query_id'])]
+        path = root / binding['path']
+        receipt = json.loads(bound_bytes(path, binding['sha256']))
+        require(json.dumps(receipt['query'], sort_keys=True) == json.dumps(entry, sort_keys=True) and receipt['contract_sha256'] == execution['contract']['sha256']
                 and receipt['origin'] in ('new_cpu', 'frozen33'), 'candidate receipt needs its actual execution origin')
         if receipt['origin'] == 'frozen33':
             historical[entry['query_id']] = receipt
+        else:
+            new_cpu[entry['query_id']] = path.parent, receipt
         native_groups[tuple(entry['physical_rows'])] = entry['query_id']
     require(len(native) == len(queries) == len(native_groups) == len(set(native_groups.values())),
             'native candidate query membership mismatch')
@@ -689,15 +753,19 @@ def bind_model_queries(m, root, split, queries, cfg):
     for q in queries:
         rows = tuple(s['row_id'] for s in q['spectra'])
         require(rows in native_groups, 'native candidate physical group differs from release')
-        native_ids[q['query_id']] = native_groups[rows]
+        oid = native_groups[rows]
+        native_ids[q['query_id']] = oid
+        if oid in new_cpu:
+            directory, receipt = new_cpu[oid]
+            verify_cpu_candidates(directory, receipt, q['candidates'], baseline[q['query_id']])
         spectra = []
         for original in q['spectra']:
             spec = dict(next(cursor))
             del spec['query_id']
+            spectrum_features({k: spec[k] for k in ION_FIELDS}, ION_CONTRACT)
             require(all(original[k] == spec[k] for k in ('precursor_mz', 'ce_value', 'ce_unit'))
                     and all(wire_numbers(original[k]) == spec[k] for k in ('mz', 'intensity')),
                     'original release observation differs from model spectrum')
-            spectrum_features({k: spec[k] for k in ION_FIELDS}, ION_CONTRACT)
             spectra.append(spec)
         result.append(dict(q, spectra=spectra))
     if historical:
@@ -783,9 +851,12 @@ def blind_queries(m, root, split, physical_table=None):
                 and cfg['policy'] == 'alternate2_1' and generation['skipped'] == []
                 and all(set(r) == {'query_id', 'pool_ppm', 'a_top25', 'pubchem_shortlist'}
                         and r['pool_ppm'] == 10 for r in source), 'candidate generation receipt/config mismatch')
+        require(len(source) == len(seen) and {r['query_id'] for r in source} == seen,
+                'candidate generator query mismatch; emit explicit empty results')
         contract = m.get('spectrum_contract', STRICT_CONTRACT)
         if contract == ION_CONTRACT:
-            queries = bind_model_queries(m, root, split, queries, cfg)
+            require(all(type(r['query_id']) is int for r in source), 'invalid baseline query ID')
+            queries = bind_model_queries(m, root, split, queries, cfg, {r['query_id']: r for r in source})
         validate_features(features, queries, physical_table, contract)
         pool = root / cfg['ruler2_pool']
         audit = read(checked(root, cfg['pool_audit']))
@@ -797,8 +868,6 @@ def blind_queries(m, root, split, physical_table=None):
         for name, binding in audit['files'].items():
             require(binding['path'] == name, 'wrong reduced pool filename')
             checked(pool, binding)
-        require(len(source) == len(seen) and {r['query_id'] for r in source} == seen,
-                'candidate generator query mismatch; emit explicit empty results')
         policy = frozen_module(POLICY, POLICY_SHA)
         original = {r['query_id']: policy.rank('alternate2_1', r) for r in source}
         sources = {}
