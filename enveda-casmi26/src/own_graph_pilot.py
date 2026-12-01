@@ -39,6 +39,10 @@ UNITS = ('eV', 'NCE', 'V', 'unknown', 'missing')
 EXTRA_CHARGES = {'[M+Na2]2+': 2, '[M+C2H3NNa]+': 1, '[3M+Ca]2+': 2}
 ADDUCT_VOCAB = (*chem.ADDUCT_LIST, *EXTRA_CHARGES)
 SPEC_FIELDS = {'precursor_mz', 'charge', 'adduct', 'ce_value', 'ce_unit', 'mz', 'intensity'}
+STRICT_CONTRACT = 'own_graph_strict_v1'
+ION_CONTRACT = 'own_graph_ion_v2'
+CE_RAW = ('collision_energy_ev', 'collision_energy_orig', 'collision_energy_orig_units')
+ION_FIELDS = SPEC_FIELDS | {'raw_mode', 'raw_adduct', 'ion_reason', *CE_RAW}
 BIND = ('row_id', 'smiles', 'score_key', 'identity_group', 'component_id', 'source', 'fold', 'split')
 
 # Independent publications. No real protocol or development-label release has been enrolled.
@@ -114,11 +118,19 @@ def manifest(path):
     digest, receipt, receipt_sha = pin
     m = json.loads(bound_bytes(path, digest))
     require(m.get('status') == 'CPU_READY', 'CPU_READY manifest required')
-    require(m.get('schema') == 'own_graph_v2' and m.get('purpose') in ('fixture', 'production'),
+    require(m.get('purpose') in ('fixture', 'production') and
+            (m.get('schema') == 'own_graph_v3' or
+             (m.get('schema') == 'own_graph_v2' and m['purpose'] == 'fixture')),
             'legacy or unknown manifest schema')
     fields = {'schema', 'status', 'purpose', 'protocol', 'validation_scope', 'decision',
               'global_fresh_certified', 'historical_exposure', 'train_data', 'train_rows', 'allocation',
               'queries', 'baseline_candidates', 'generation', 'dev_comparators'}
+    if m['schema'] == 'own_graph_v3':
+        fields.update(('spectrum_contract', 'model_spectra', 'candidate_execution'))
+        require(m.get('spectrum_contract') == ION_CONTRACT and all(
+            isinstance(m.get(k), dict) and set(m[k]) == set(m['queries'])
+            for k in ('model_spectra', 'candidate_execution', 'generation', 'baseline_candidates')),
+            'incomplete versioned model or candidate bindings')
     if m['purpose'] == 'fixture':
         fields.add('dev_labels')
     require(set(m) <= fields, 'unexpected blind manifest fields')
@@ -279,15 +291,41 @@ def signed_charge(adduct):
     return sign * z
 
 
-def spectrum_features(s):
-    require(set(s) == SPEC_FIELDS, 'unexpected spectral fields')
-    precursor, adduct = s['precursor_mz'], s['adduct']
-    require(math.isfinite(precursor) and precursor > 0, 'invalid precursor')
+def ion_projection(mode, adduct):
+    require(mode in ('positive', 'negative'), 'invalid published ionization mode')
+    require(adduct is None or isinstance(adduct, str), 'invalid published adduct')
+    if adduct not in chem.ADDUCTS and adduct not in EXTRA_CHARGES:
+        return '<unk>', 0, 'unknown_adduct'
     charge = signed_charge(adduct)
-    require(s['charge'] == charge, 'charge and adduct disagree')
+    if (mode == 'positive') != (charge > 0):
+        return '<unk>', 0, 'polarity_conflict'
+    return adduct, charge, 'observed'
+
+
+def spectrum_fields(contract):
+    if contract == STRICT_CONTRACT:
+        return SPEC_FIELDS
+    require(contract == ION_CONTRACT, 'unknown observation contract')
+    require(chem.ADDUCT_LIST.count('<unk>') == ADDUCT_VOCAB.count('<unk>') == 1,
+            'expected one existing unknown adduct column')
+    return ION_FIELDS
+
+
+def spectrum_features(s, contract=STRICT_CONTRACT):
+    require(set(s) == spectrum_fields(contract), 'unexpected spectral fields')
+    precursor, adduct = s['precursor_mz'], s['adduct']
+    require(precursor is not None and math.isfinite(precursor) and precursor > 0, 'invalid precursor')
+    if contract == ION_CONTRACT:
+        expected, charge, reason = ion_projection(s['raw_mode'], s['raw_adduct'])
+        require((adduct, s['ion_reason']) == (expected, reason), 'model adduct or ion reason mismatch')
+        require((s['ce_value'], s['ce_unit']) == selected_ce(s), 'selected collision energy mismatch')
+    else:
+        charge = signed_charge(adduct)
+    require((contract == STRICT_CONTRACT or type(s['charge']) is int) and s['charge'] == charge, 'charge and adduct disagree')
     require(len(s['mz']) == len(s['intensity']), 'unaligned peaks')
     peaks = [(m, i) for m, i in zip(s['mz'], s['intensity'])
-             if math.isfinite(m) and math.isfinite(i) and m > 0 and i > 0]
+             if isinstance(m, (float, int)) and isinstance(i, (float, int))
+             and math.isfinite(m) and math.isfinite(i) and m > 0 and i > 0]
     peaks.sort(key=lambda pair: -pair[1])
     require(peaks, 'spectrum has no usable peaks')
     base = peaks[0][1]
@@ -395,11 +433,8 @@ def rerank(items, scores):
     return permute(*candidate_fields(items), scores)
 
 
-def native_spectrum(raw):
-    adduct = raw['adduct']
-    charge = signed_charge(adduct)
-    require(raw['ionization_mode'] == ('positive' if charge > 0 else 'negative'), 'row polarity mismatch')
-    ev = [v for v in (raw['collision_energy_ev'] or []) if v is not None and math.isfinite(v)]
+def selected_ce(raw):
+    ev = [v for v in (raw['collision_energy_ev'] or []) if isinstance(v, (int, float)) and math.isfinite(v)]
     if ev:
         value, unit = statistics.median(ev), 'eV'
     else:
@@ -412,6 +447,35 @@ def native_spectrum(raw):
             suffix = (match[2] or '').upper()
             if not suffix or suffix == unit.upper() or (suffix == '%' and unit == 'NCE'):
                 value = float(match[1])
+    return value, unit
+
+
+def wire_numbers(values):
+    # Preserve null, order and IEEE special values in strict JSON sidecars.
+    if values is None:
+        return None
+    return [v if v is None or math.isfinite(v) else str(v) for v in values]
+
+
+def raw_observation(raw):
+    return dict(raw_mode=raw['ionization_mode'], raw_adduct=raw['adduct'],
+                precursor_mz=raw['precursor_mz'], mz=wire_numbers(raw['ms2_mzs']),
+                intensity=wire_numbers(raw['ms2_normalized_intensities']),
+                collision_energy_ev=wire_numbers(raw['collision_energy_ev']),
+                collision_energy_orig=raw['collision_energy_orig'],
+                collision_energy_orig_units=raw['collision_energy_orig_units'])
+
+
+def native_spectrum(raw, contract=STRICT_CONTRACT):
+    spectrum_fields(contract)
+    adduct = raw['adduct']
+    value, unit = selected_ce(raw)
+    if contract == ION_CONTRACT:
+        projected, charge, reason = ion_projection(raw['ionization_mode'], adduct)
+        return dict(raw_observation(raw), charge=charge, adduct=projected, ion_reason=reason,
+                    ce_unit=unit, ce_value=value)
+    charge = signed_charge(adduct)
+    require(raw['ionization_mode'] == ('positive' if charge > 0 else 'negative'), 'row polarity mismatch')
     return dict(precursor_mz=raw['precursor_mz'], charge=charge, adduct=adduct,
                 mz=raw['ms2_mzs'], intensity=raw['ms2_normalized_intensities'], ce_unit=unit, ce_value=value)
 
@@ -462,26 +526,36 @@ def physical_rows(path, ids, columns):
     require(cursor == len(wanted), 'physical row outside official table')
 
 
-def training_spectra(path, rows):
+def training_spectra(path, rows, contract=STRICT_CONTRACT, observations=None):
     by_row = {r['row_id']: r for r in rows}
+    require(len(rows) == len(by_row), 'duplicate training physical row')
     spectra = {}
     for idx, raw in physical_rows(path, by_row, PHYSICAL + ['normalized_smiles']):
         r = by_row[idx]
         require(raw['ingest_lib'] == r['source'] and raw['normalized_smiles'] == r['smiles'],
                 f'physical row source/structure mismatch: {idx}')
-        spectra[idx] = spectrum_features(native_spectrum(raw))
+        spec = native_spectrum(raw, contract)
+        spectra[idx] = spectrum_features(spec, contract)
+        if observations is not None:
+            observations[idx] = dict(spec, row_id=idx, query_id=None)
     return spectra
 
 
-def blind_provenance(path, queries, allocation):
+def blind_provenance(path, queries, allocation, contract=STRICT_CONTRACT):
     ids = {str(q['query_id']): sorted(s['row_id'] for s in q['spectra']) for q in queries}
     require(ids == allocation, 'physical query allocation differs from isolation audit')
     by_row = {s['row_id']: s for q in queries for s in q['spectra']}
+    require(len(ids) == len(queries) and len(by_row) == sum(len(q['spectra']) for q in queries),
+            'duplicate query or physical row')
     sources = {}
     # The physical projection excludes structures, formula, identity and labels.
     for idx, raw in physical_rows(path, by_row, PHYSICAL):
-        given = spectrum_features({k: by_row[idx][k] for k in SPEC_FIELDS})
-        native = spectrum_features(native_spectrum(raw))
+        spec = {k: v for k, v in by_row[idx].items() if k != 'row_id'}
+        if contract == ION_CONTRACT:
+            require(all(spec[k] == v for k, v in raw_observation(raw).items()),
+                    f'blind physical raw observation mismatch: {idx}')
+        given = spectrum_features(spec, contract)
+        native = spectrum_features(native_spectrum(raw, contract), contract)
         require(all(torch.equal(a, b) for a, b in zip(given, native)), f'blind physical spectrum mismatch: {idx}')
         sources[idx] = raw['ingest_lib']
     return sources
@@ -499,7 +573,82 @@ def data_path(m, root):
     return path
 
 
-def validate_features(path, queries, physical_table=None):
+def make_model_sidecar(physical_table, queries, split, inputs):
+    pairs = [(q['query_id'], s['row_id']) for q in queries for s in q['spectra']]
+    ids = {i for _, i in pairs}
+    require(len(ids) == len(pairs), 'duplicate physical row in model sidecar')
+    rows = {i: native_spectrum(raw, ION_CONTRACT) for i, raw in physical_rows(physical_table, ids, PHYSICAL)}
+    return dict(schema=ION_CONTRACT, split=split, inputs=inputs,
+                spectra=[dict(rows[i], query_id=qid, row_id=i) for qid, i in pairs])
+
+
+def bind_model_queries(m, root, split, queries, cfg):
+    # The worker reads a native queries.json and measured.parquet. The release
+    # query is a separate serialization, and may use an independent opaque ID.
+    execution = m['candidate_execution'][split]
+    native = read(checked(root, execution['queries']))
+    binding = read(checked(root, execution['input_binding']))
+    effective = read(checked(root, execution['effective_config']))
+    contract = read(checked(root, execution['contract']))
+    measured = checked(root, execution['measured'])
+    inputs = {'queries.json': execution['queries']['sha256'], 'measured.parquet': execution['measured']['sha256']}
+    shared = dict(inputs, **{'input_binding.json': execution['input_binding']['sha256'],
+                              'effective_config.json': execution['effective_config']['sha256']})
+    require(binding['split'] == split and all(binding['input_sha256'][k] == v for k, v in inputs.items())
+            and effective['input_binding_sha256'] == execution['input_binding']['sha256']
+            and all(contract['shared'][k] == v for k, v in shared.items())
+            and contract['adapters']['worker.py'] == cfg['effective_generator']['sha256'],
+            'native candidate execution input or worker SHA mismatch')
+    source = dict(physical_table_sha256=m['train_data']['sha256'],
+                  release_queries_sha256=m['queries'][split]['sha256'],
+                  generation_sha256=m['generation'][split]['sha256'],
+                  release_feature_sha256=cfg['feature_table']['sha256'],
+                  candidate_queries_sha256=inputs['queries.json'], measured_sha256=inputs['measured.parquet'],
+                  execution_contract_sha256=execution['contract']['sha256'])
+    sidecar = read(checked(root, m['model_spectra'][split]))
+    require(set(sidecar) == {'schema', 'split', 'inputs', 'spectra'} and sidecar['schema'] == ION_CONTRACT
+            and sidecar['split'] == split and sidecar['inputs'] == source, 'model sidecar input binding mismatch')
+
+    native_groups = {}
+    receipts = execution['receipts']
+    require(set(receipts) == {str(entry['query_id']) for entry in native},
+            'missing per-query candidate execution receipt')
+    for index, entry in enumerate(native):
+        require(set(entry) == {'query_id', 'draw_order', 'physical_rows'} and entry['draw_order'] == index
+                and type(entry['query_id']) is int and all(type(i) is int for i in entry['physical_rows']),
+                'invalid native candidate query')
+        receipt = read(checked(root, receipts[str(entry['query_id'])]))
+        require(receipt['query'] == entry and receipt['contract_sha256'] == execution['contract']['sha256']
+                and receipt['origin'] == 'new_cpu', 'candidate receipt needs its actual execution origin')
+        native_groups[tuple(entry['physical_rows'])] = entry['query_id']
+    require(len(native) == len(queries) == len(native_groups) == len(set(native_groups.values())),
+            'native candidate query membership mismatch')
+    expected = [(q['query_id'], s['row_id']) for q in queries for s in q['spectra']]
+    model = sidecar['spectra']
+    require(all(set(s) == ION_FIELDS | {'query_id', 'row_id'} and
+                type(s['query_id']) is type(s['row_id']) is int for s in model)
+            and [(s['query_id'], s['row_id']) for s in model] == expected, 'model sidecar physical order mismatch')
+    cursor = iter(model)
+    native_ids = {}
+    result = []
+    for q in queries:
+        rows = tuple(s['row_id'] for s in q['spectra'])
+        require(rows in native_groups, 'native candidate physical group differs from release')
+        native_ids[q['query_id']] = native_groups[rows]
+        spectra = []
+        for original in q['spectra']:
+            spec = dict(next(cursor))
+            del spec['query_id']
+            require(all(original[k] == spec[k] for k in ('precursor_mz', 'mz', 'intensity', 'ce_value', 'ce_unit')),
+                    'original release observation differs from model spectrum')
+            spectrum_features({k: spec[k] for k in ION_FIELDS}, ION_CONTRACT)
+            spectra.append(spec)
+        result.append(dict(q, spectra=spectra))
+    validate_features(measured, result, contract=ION_CONTRACT, native_ids=native_ids)
+    return result
+
+
+def validate_features(path, queries, physical_table=None, contract=STRICT_CONTRACT, native_ids=None):
     import pyarrow as pa
     import pyarrow.parquet as pq
     schema = pa.schema([('ionization_mode', pa.string()), ('adduct', pa.string()), ('precursor_mz', pa.float64()),
@@ -508,7 +657,8 @@ def validate_features(path, queries, physical_table=None):
                         ('query_id', pa.int64()), ('physical_row', pa.int64())])
     require(pq.read_schema(path).equals(schema), 'unexpected measured feature schema')
     rows = pq.read_table(path, use_threads=False).to_pylist()
-    measured = {(q['query_id'], s['row_id']): s for q in queries for s in q['spectra']}
+    measured = {((native_ids[q['query_id']] if native_ids is not None else q['query_id']), s['row_id']): s
+                for q in queries for s in q['spectra']}
     require(len(rows) == len(measured) and {(r['query_id'], r['physical_row']) for r in rows} == set(measured),
             'physical generator feature allocation mismatch')
     if physical_table is not None:
@@ -518,7 +668,9 @@ def validate_features(path, queries, physical_table=None):
             for name in columns:
                 # Arrow can preserve missing numeric observations as IEEE NaN.
                 expected, value = raw[name], by_row[idx][name]
-                if name == 'collision_energy_ev' and expected is not None and value is not None:
+                if contract == ION_CONTRACT and name in ('collision_energy_ev', 'ms2_mzs', 'ms2_normalized_intensities'):
+                    require(wire_numbers(expected) == wire_numbers(value), f'physical generator column mismatch: {name}')
+                elif name == 'collision_energy_ev' and expected is not None and value is not None:
                     require(len(expected) == len(value) and all(a == b or
                             (isinstance(a, float) and isinstance(b, float) and math.isnan(a) and math.isnan(b))
                             for a, b in zip(expected, value)), 'physical generator collision energy mismatch')
@@ -526,6 +678,12 @@ def validate_features(path, queries, physical_table=None):
                     require(expected == value, f'physical generator column mismatch: {name}')
     for r in rows:
         spec = measured[r['query_id'], r['physical_row']]
+        if contract == ION_CONTRACT:
+            require((r['ionization_mode'], r['adduct'], r['precursor_mz'], wire_numbers(r['ms2_mzs']),
+                     wire_numbers(r['ms2_normalized_intensities']), wire_numbers(r['collision_energy_ev']))
+                    == (spec['raw_mode'], spec['raw_adduct'], spec['precursor_mz'], spec['mz'],
+                        spec['intensity'], spec['collision_energy_ev']), 'physical generator raw observation mismatch')
+            continue
         ev = [n for n in (r['collision_energy_ev'] or []) if n is not None and math.isfinite(n)]
         if ev:
             require((spec['ce_unit'], spec['ce_value']) == ('eV', statistics.median(ev)),
@@ -566,7 +724,10 @@ def blind_queries(m, root, split, physical_table=None):
                 and cfg['policy'] == 'alternate2_1' and generation['skipped'] == []
                 and all(set(r) == {'query_id', 'pool_ppm', 'a_top25', 'pubchem_shortlist'}
                         and r['pool_ppm'] == 10 for r in source), 'candidate generation receipt/config mismatch')
-        validate_features(features, queries, physical_table)
+        contract = m.get('spectrum_contract', STRICT_CONTRACT)
+        if contract == ION_CONTRACT:
+            queries = bind_model_queries(m, root, split, queries, cfg)
+        validate_features(features, queries, physical_table, contract)
         pool = root / cfg['ruler2_pool']
         audit = read(checked(root, cfg['pool_audit']))
         require(audit['split'] == split and audit['queries_sha256'] == generation['queries_sha256']
@@ -600,11 +761,16 @@ def blind_queries(m, root, split, physical_table=None):
     return queries
 
 
-def packed_query(q):
+def packed_query(q, contract=STRICT_CONTRACT):
     items = q['candidates']
     keys, formulas = candidate_fields(items)
-    return dict(query_id=q['query_id'], row_ids=[s['row_id'] for s in q['spectra']], keys=keys, formulas=formulas,
-                spectra=[spectrum_features({k: s[k] for k in SPEC_FIELDS}) for s in q['spectra']],
+    fields = spectrum_fields(contract)
+    observations = {}
+    if contract == ION_CONTRACT:
+        observations = dict(spectrum_contract=contract,
+                            observations=[dict(s, query_id=q['query_id']) for s in q['spectra']])
+    return dict(**observations, query_id=q['query_id'], row_ids=[s['row_id'] for s in q['spectra']], keys=keys, formulas=formulas,
+                spectra=[spectrum_features({k: s[k] for k in fields}, contract) for s in q['spectra']],
                 graphs=[graph_features(c['smiles']) for c in items])
 
 
@@ -626,7 +792,11 @@ def prepare(path, out):
         check_native_membership(native, rows)
         verify_training_authority(rows, AUTHORITY)
     negatives = frozen_negatives(rows) if m['purpose'] == 'production' else mine_negatives(rows)
-    spectra = training_spectra(table, rows)
+    contract = m.get('spectrum_contract', STRICT_CONTRACT)
+    observations = {} if contract == ION_CONTRACT else None
+    if observations is not None and m['purpose'] == 'fixture':
+        require(sha(table) == m['train_data']['sha256'], 'fixture physical table SHA mismatch')
+    spectra = training_spectra(table, rows, contract, observations)
     graphs = {}
     groups = defaultdict(list)
     for r in rows:
@@ -646,17 +816,20 @@ def prepare(path, out):
     seen_row_ids = set(spectra)
     for split in m['queries']:
         require(split in ('dev', 'lockedtest'), 'unknown blind partition')
-        queries = blind_queries(m, root, split, table if m['purpose'] == 'production' else None)
+        queries = blind_queries(m, root, split, table if m['purpose'] == 'production' or contract == ION_CONTRACT else None)
         expected = {(i, qid) for i, (_, qid, part) in allocation.items() if part == split}
         require(all(q['spectra'] for q in queries) and expected ==
                 {(s['row_id'], q['query_id']) for q in queries for s in q['spectra']},
                 'blind query rows differ from independent allocation')
-        blind[split] = [packed_query(q) for q in queries]
-        if m['purpose'] == 'production':
+        if m['purpose'] == 'production' or contract == ION_CONTRACT:
             by_query = defaultdict(list)
             for i, qid in sorted(expected):
                 by_query[str(qid)].append(i)
-            sources = blind_provenance(table, queries, by_query)
+            sources = blind_provenance(table, queries, by_query, contract)
+        else:
+            sources = {}
+        blind[split] = [packed_query(q, contract) for q in queries]
+        if sources:
             for q in blind[split]:
                 q['row_sources'] = [sources[i] for i in q['row_ids']]
         ids = {i for q in blind[split] for i in q['row_ids']}
@@ -664,21 +837,25 @@ def prepare(path, out):
         seen_row_ids.update(ids)
     out.mkdir(parents=True, exist_ok=False)
     pack = out/'training.pt'
-    torch.save(dict(graphs=graphs, spectra=spectra, groups=dict(groups), negatives=negatives,
+    metadata = dict(spectrum_contract=contract, observations=observations) if observations is not None else {}
+    torch.save(dict(**metadata, graphs=graphs, spectra=spectra, groups=dict(groups), negatives=negatives,
                     rows=[{k: r[k] for k in BIND} for r in rows]), pack)
     qrefs = {}
     for split, queries in blind.items():
         qp = out/f'{split}_blind.pt'
         torch.save(queries, qp)
         qrefs[split] = ref(qp)
-    write(out/'VERIFIED.json', dict(schema='own_graph_verified_v1', purpose=m['purpose'],
+    write(out/'VERIFIED.json', dict(schema='own_graph_verified_v2' if observations is not None else 'own_graph_verified_v1',
+          **({'spectrum_contract': contract} if observations is not None else {}), purpose=m['purpose'],
           manifest_sha256=sha(path), code_sha256=sha(SOURCE), config=CONFIG, rows=len(rows), anchors=len(groups),
           training=ref(pack), blind=qrefs, blind_counts={s: len(q) for s, q in blind.items()}))
 
 
 def verified(path, receipt):
     m, v = manifest(path), read(receipt)
-    require(v['schema'] == 'own_graph_verified_v1' and v['manifest_sha256'] == sha(path)
+    version = 'own_graph_verified_v2' if m['schema'] == 'own_graph_v3' else 'own_graph_verified_v1'
+    require(v['schema'] == version and v.get('spectrum_contract') == m.get('spectrum_contract')
+            and v['manifest_sha256'] == sha(path)
             and v['config'] == CONFIG and v['code_sha256'] == sha(SOURCE) and v['purpose'] == m['purpose'],
             'verified receipt differs from manifest/config/code')
     return m, v
@@ -905,7 +1082,15 @@ def freeze_rank(model, queries, path, split, out, device, bindings):
 def rank_fixture(path, out, split='dev'):
     m = manifest(path)
     require(m['purpose'] == 'fixture', 'random fixture ranking only')
-    queries = [packed_query(q) for q in blind_queries(m, path.parent, split)]
+    contract = m.get('spectrum_contract', STRICT_CONTRACT)
+    queries = blind_queries(m, path.parent, split)
+    if contract == ION_CONTRACT:
+        allocation = defaultdict(list)
+        for i, (_, qid, part) in sorted(allocation_rows(path.parent, m).items()):
+            if part == split:
+                allocation[str(qid)].append(i)
+        blind_provenance(data_path(m, path.parent), queries, allocation, contract)
+    queries = [packed_query(q, contract) for q in queries]
     torch.manual_seed(CONFIG['seed'])
     freeze_rank(DualEncoder(), queries, path, split, out, 'cpu', dict(fixture_seed=CONFIG['seed']))
 
