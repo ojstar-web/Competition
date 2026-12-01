@@ -499,7 +499,7 @@ def data_path(m, root):
     return path
 
 
-def validate_features(path, queries):
+def validate_features(path, queries, physical_table=None):
     import pyarrow as pa
     import pyarrow.parquet as pq
     schema = pa.schema([('ionization_mode', pa.string()), ('adduct', pa.string()), ('precursor_mz', pa.float64()),
@@ -511,15 +511,32 @@ def validate_features(path, queries):
     measured = {(q['query_id'], s['row_id']): s for q in queries for s in q['spectra']}
     require(len(rows) == len(measured) and {(r['query_id'], r['physical_row']) for r in rows} == set(measured),
             'physical generator feature allocation mismatch')
+    if physical_table is not None:
+        by_row = {r['physical_row']: r for r in rows}
+        columns = [name for name in schema.names if name not in ('query_id', 'physical_row')]
+        for idx, raw in physical_rows(physical_table, by_row, columns):
+            for name in columns:
+                # Arrow can preserve missing numeric observations as IEEE NaN.
+                expected, value = raw[name], by_row[idx][name]
+                if name == 'collision_energy_ev' and expected is not None and value is not None:
+                    require(len(expected) == len(value) and all(a == b or
+                            (isinstance(a, float) and isinstance(b, float) and math.isnan(a) and math.isnan(b))
+                            for a, b in zip(expected, value)), 'physical generator collision energy mismatch')
+                else:
+                    require(expected == value, f'physical generator column mismatch: {name}')
     for r in rows:
         spec = measured[r['query_id'], r['physical_row']]
+        ev = [n for n in (r['collision_energy_ev'] or []) if n is not None and math.isfinite(n)]
+        if ev:
+            require((spec['ce_unit'], spec['ce_value']) == ('eV', statistics.median(ev)),
+                    'physical generator collision energy mismatch')
         require(r['ionization_mode'] == ('positive' if spec['charge'] > 0 else 'negative')
                 and (r['adduct'], r['precursor_mz'], r['ms2_mzs'], r['ms2_normalized_intensities'])
                 == (spec['adduct'], spec['precursor_mz'], spec['mz'], spec['intensity']),
                 'physical generator feature values mismatch')
 
 
-def blind_queries(m, root, split):
+def blind_queries(m, root, split, physical_table=None):
     queries = jsonlines(checked(root, m['queries'][split]))
     seen, seen_rows = set(), set()
     for q in queries:
@@ -547,8 +564,9 @@ def blind_queries(m, root, split):
                 and adapter.is_file() and generation['policy_sha256'] == POLICY_SHA
                 and cfg['mass_window_ppm'] == 10 and cfg['fallback_30ppm'] is False
                 and cfg['policy'] == 'alternate2_1' and generation['skipped'] == []
-                and all(r['pool_ppm'] == 10 for r in source), 'candidate generation receipt/config mismatch')
-        validate_features(features, queries)
+                and all(set(r) == {'query_id', 'pool_ppm', 'a_top25', 'pubchem_shortlist'}
+                        and r['pool_ppm'] == 10 for r in source), 'candidate generation receipt/config mismatch')
+        validate_features(features, queries, physical_table)
         pool = root / cfg['ruler2_pool']
         audit = read(checked(root, cfg['pool_audit']))
         require(audit['split'] == split and audit['queries_sha256'] == generation['queries_sha256']
@@ -628,7 +646,7 @@ def prepare(path, out):
     seen_row_ids = set(spectra)
     for split in m['queries']:
         require(split in ('dev', 'lockedtest'), 'unknown blind partition')
-        queries = blind_queries(m, root, split)
+        queries = blind_queries(m, root, split, table if m['purpose'] == 'production' else None)
         expected = {(i, qid) for i, (_, qid, part) in allocation.items() if part == split}
         require(all(q['spectra'] for q in queries) and expected ==
                 {(s['row_id'], q['query_id']) for q in queries for s in q['spectra']},
@@ -677,14 +695,7 @@ def training_gate(path, receipt, approval, mode):
             and a['peak_mib'] > 0 and
             datetime.fromisoformat(a['expires_utc'].replace('Z', '+00:00')) > datetime.now(timezone.utc),
             'GPU resource approval invalid, stale or not scoped to this run')
-    data_path(m, path.parent)
-    require(sha(AUTHORITY) == AUTHORITY_SHA, 'official structure authority changed')
-    for field in ('allocation', 'train_rows'):
-        checked(path.parent, m[field])
-    for split in m['queries']:
-        checked(path.parent, m['queries'][split])
-        checked(path.parent, m['baseline_candidates'][split])
-        checked(path.parent, m['generation'][split])
+    # The preparer attests source inputs. Blind workers receive only verified caches.
     checked(receipt.parent, v['training'])
     for b in v['blind'].values():
         checked(receipt.parent, b)
@@ -839,11 +850,14 @@ def probe_run(model, opt, pack, rng, dev, v, receipt, a, out):
     model.to('cpu').eval()
     ranking = {split: probe_partition(model, receipt.parent, v['blind'][split], v['blind_counts'][split], out)
                for split in ('dev', 'lockedtest')}
+    step_p95 = float(np.quantile(times, .95))
     write(out/'probe.json', dict(schema='own_graph_probe_v2', **{'pass': False},
           decision='NO_GO_BUDGET_UNVERIFIED', verified_sha256=sha(receipt), gpu_uuid=a['gpu_uuid'],
           nvml_post_step_sample_max_mib=peak, torch_peak_allocated_bytes=allocated, torch_peak_reserved_bytes=reserved,
           minimum_sampled_free_mib=min_free, approved_peak_mib=a['peak_mib'], other_reserved_mib=a['other_reserved_mib'],
-          headroom_mib=a['headroom_mib'], steps=len(times), step_seconds_p95=float(np.quantile(times, .95)),
+          headroom_mib=a['headroom_mib'], steps=len(times), step_seconds_p95=step_p95,
+          projected_training_seconds=step_p95 * CONFIG['steps'],
+          projected_combined_rank_seconds=sum(part['projected_seconds'] for part in ranking.values()),
           rank_device='cpu', partitions=ranking, elapsed_seconds=time.monotonic()-start,
           limits='NVML post-step samples may miss process peaks. Torch tracks its allocator only. '
                  'Selected workloads and output size proxies cannot certify full runtime or memory.',
@@ -985,6 +999,8 @@ def development_release(path, m):
             and release['allocation_sha256'] == m['allocation']['sha256'], 'development release scope mismatch')
     approved = Path(release['labels']['path'])
     require(approved.is_absolute() and approved.resolve() == approved, 'development release path is not canonical')
+    require(re.fullmatch('[a-f0-9]{64}', release['labels']['sha256']) is not None,
+            'invalid development release digest')
     if 'dev_labels' in m:
         request = m['dev_labels']
         require(path.parent.absolute()/request['path'] == approved and request['sha256'] == release['labels']['sha256'],
@@ -1044,6 +1060,9 @@ def score(path, out, split):
             return 1/(1+keys.index(truth)) if truth in keys else 0.
         a, b = rr(result['ranked_keys']), rr(result['baseline_keys'])
         grouped[arm][group].append((a, b, int(bool(a))))
+    if m['purpose'] == 'production':
+        require({arm: len(groups) for arm, groups in grouped.items()} == {'ood': 128, 'control': 128},
+                'development label cohort differs from the approved release')
     diagnostics = {}
     refs = m.get('dev_comparators', {})
     for name in ('v80', 'x1full'):
