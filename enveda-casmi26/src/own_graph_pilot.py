@@ -53,6 +53,7 @@ BIND = ('row_id', 'smiles', 'score_key', 'identity_group', 'component_id', 'sour
 TRAIN_RELEASES = {}
 # Fixed executor-side directory administered by the independent resource custodian.
 PROBE_AUTHORITY = Path('/etc/casmi-own-graph/probe-train')
+PROBE_CLAIMS = Path('/var/lib/casmi-own-graph/probe-claims')
 TRAIN_INPUTS = ('train_data', 'train_rows', 'allocation', 'authority', 'native_members',
                 'negatives', 'isolation', 'draft_metadata', 'observations')
 BLIND_RELEASES = {}
@@ -1134,6 +1135,120 @@ def verified_train(path, receipt):
     cache = checked(receipt.parent, v['training'])
     require(cache.stat().st_size == v['training']['bytes'], 'training cache size changed')
     return v
+
+
+def probe_approval(path, receipt, approval, *, claim=False):
+    v = verified_train(path, receipt)
+    run = approval.stem
+    require(re.fullmatch(r'[0-9a-f-]{36}', run) and str(UUID(run)) == run and UUID(run).version == 4
+            and approval.resolve() == PROBE_AUTHORITY / f'{run}.json', 'NO_GO: independent probe approval required')
+    payload = approval.read_bytes()
+    a = json.loads(payload)
+    require(a.get('schema') == 'own_graph_resource_approval_v1' and a.get('stage') == 'probe-train'
+            and a.get('purpose') == v['purpose'] and a.get('approved') is True and a.get('approved_by')
+            and a.get('run_id') == run and a.get('executor') == platform.node()
+            and a.get('gpu_uuid') and re.fullmatch(r'GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', a['gpu_uuid'])
+            and a.get('receipt_sha256') == sha(receipt) and a.get('manifest_sha256') == sha(path)
+            and a.get('source_sha256') == v['code_sha256'] and a.get('cache_sha256') == v['training']['sha256'],
+            'NO_GO: probe approval identity mismatch')
+    expiry = datetime.fromisoformat(a['expires_utc'])
+    require(expiry.tzinfo is not None and expiry > datetime.now(timezone.utc), 'NO_GO: expired probe approval')
+    require(type(a.get('wall_seconds')) is int and a['wall_seconds'] == 300 and
+            all(type(a.get(k)) is int and a[k] > 0 for k in ('peak_mib', 'headroom_mib', 'rss_mib', 'as_mib'))
+            and type(a.get('other_reserved_mib')) is int and a['other_reserved_mib'] >= 0
+            and type(a.get('sample_seconds')) in (float, int) and 0 < a['sample_seconds'] <= 1
+            and type(a.get('allocator_fraction')) in (float, int) and 0 < a['allocator_fraction'] <= 1,
+            'NO_GO: invalid probe resource limits')
+    if claim:
+        # Separate custodian-controlled input and persistent single-use claim directories.
+        write(PROBE_CLAIMS / f'{run}.claimed', dict(run_id=run, approval_sha256=hashlib.sha256(payload).hexdigest()))
+    return a
+
+
+def probe_train(path, receipt, approval, out):
+    a = probe_approval(path, receipt, approval)
+    require(a['purpose'] == 'production', 'NO_GO: fixture cannot authorize a GPU diagnostic')
+    raise ValueError('NO_GO: target executor GPU monitor and resource release have not been qualified')
+
+
+def group_rss(pid):
+    pages = live = 0
+    for entry in Path('/proc').iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            fields = (entry/'stat').read_text().rsplit(') ', 1)[1].split()
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # A process exited between enumeration and sampling.
+        if int(fields[2]) == pid and fields[0] != 'Z':
+            pages += int(fields[21])
+            live += 1
+    return pages * os.sysconf('SC_PAGE_SIZE'), live
+
+
+def supervise_probe_group(argv, wall_seconds, rss_mib, interval, monitor):
+    # CPU-tested supervisor for cooperating children which stay in the worker's PGID.
+    start = time.monotonic()
+    deadline = start + wall_seconds
+    proc = subprocess.Popen(argv, start_new_session=True)
+    peak = samples = 0
+    try:
+        while True:
+            require(time.monotonic() < deadline, 'probe wall timeout')
+            rss, live = group_rss(proc.pid)
+            peak = max(peak, rss)
+            require(rss <= rss_mib * 2**20, 'probe group RSS limit exceeded')
+            monitor(proc.pid)  # Backend errors must propagate through group cleanup.
+            samples += 1
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, 'probe wall timeout')
+            status = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            if status is not None:
+                require(status.si_code == os.CLD_EXITED and status.si_status == 0, 'probe worker failed')
+                require(group_rss(proc.pid)[1] == 0, 'probe worker left live descendants')
+                break
+            time.sleep(min(interval, remaining))
+    finally:
+        # Keep the leader unreaped until the signal, so its PID/PGID cannot be recycled.
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+    return dict(pid=proc.pid, sample_interval_seconds=interval, samples=samples,
+                elapsed_seconds=time.monotonic()-start, sampled_group_rss_peak_bytes=peak, budget_verified=False)
+
+
+def diagnostic_batches(pack, run_step, synchronize, save_reload):
+    # Private worker protocol. The CLI stays closed until the GPU supervisor is qualified.
+    rng = random.Random(CONFIG['seed'])
+    stress = stress_batch(pack)
+    times = []
+    for batch in (stress, None, stress, None):
+        start = time.monotonic()
+        run_step(pack, rng, batch)
+        synchronize()
+        times.append(time.monotonic()-start)
+    save_reload()
+    return dict(stage='PROBE_TRAIN_DIAGNOSTIC', budget_verified=False, step_seconds=times,
+                median_step_seconds=statistics.median(times), max_step_seconds=max(times),
+                projected_training_seconds_at_sample_max=max(times)*CONFIG['steps'])
+
+
+def _diagnose_training_cache(cache, scratch, device):
+    start = time.monotonic()
+    pack = torch.load(cache, weights_only=True, map_location='cpu')
+    load_seconds = time.monotonic()-start
+    torch.manual_seed(CONFIG['seed'])
+    model = DualEncoder().to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=CONFIG['lr'], weight_decay=CONFIG['wd'])
+    def run(pack, rng, batch):
+        step(model, opt, pack, rng, device, batch)
+    def save_reload():
+        with tempfile.TemporaryDirectory(dir=scratch) as directory:
+            path = Path(directory)/'diagnostic.pt'
+            torch.save(model.state_dict(), path)
+            model.load_state_dict(torch.load(path, weights_only=True, map_location=device))
+            torch.cuda.synchronize(device)
+    result = diagnostic_batches(pack, run, lambda: torch.cuda.synchronize(device), save_reload)
+    return dict(result, cold_load_seconds=load_seconds)
 
 
 def prepare(path, out):
