@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -10,8 +11,10 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
 import random
 import re
+import signal
 import statistics
 import subprocess
 import sys
@@ -47,6 +50,11 @@ BIND = ('row_id', 'smiles', 'score_key', 'identity_group', 'component_id', 'sour
 
 # Independent publications. No real protocol or development-label release has been enrolled.
 # Keys are absolute manifest paths. Fixture tests install synthetic pins in process only.
+TRAIN_RELEASES = {}
+# Fixed executor-side directory administered by the independent resource custodian.
+PROBE_AUTHORITY = Path('/etc/casmi-own-graph/probe-train')
+TRAIN_INPUTS = ('train_data', 'train_rows', 'allocation', 'authority', 'native_members',
+                'negatives', 'isolation', 'draft_metadata', 'observations')
 BLIND_RELEASES = {}
 DEV_RELEASES = {}
 SCOPE = 'prospective_exploratory_historical_exposure_unknown'
@@ -259,14 +267,20 @@ def frozen_negatives(rows):
 
 
 def frozen_pair_keys(members):
-    import pyarrow.parquet as pq
     path = checked(PREP, dict(path='train_negatives.parquet', sha256=NEGATIVE_SHA))
+    require(len(members) == 8192, 'frozen training counts differ')
+    return ordered_pair_keys(members, path, 44112)
+
+
+def ordered_pair_keys(members, path, count):
+    import pyarrow.parquet as pq
     pairs = pq.read_table(path, use_threads=False).to_pylist()
-    require(len(pairs) == 44112 and len(members) == 8192, 'frozen training counts differ')
+    require(len(pairs) == count, 'frozen training counts differ')
     result = defaultdict(list)
     order = {}
     for pair in pairs:
         key, neg = pair['anchor_scorekey'], pair['negative_scorekey']
+        require(key in members and neg in members, 'unknown frozen negative endpoint')
         group, comp, formula, _ = members[key]
         other, other_comp, other_formula, _ = members[neg]
         ranked = result[key]
@@ -484,6 +498,18 @@ def wire_numbers(values):
     return [v if v is None or math.isfinite(v) else str(v) for v in values]
 
 
+def validate_release_numbers(s):
+    require(type(s['precursor_mz']) in (int, float) and math.isfinite(s['precursor_mz']),
+            'invalid original release precursor_mz')
+    require(type(s['charge']) is int, 'invalid original release charge')
+    ce = s['ce_value']
+    require(ce is None or (type(ce) in (int, float) and math.isfinite(ce)), 'invalid original release ce_value')
+    for name in ('mz', 'intensity'):
+        # Published peaks retain raw nulls and IEEE values until wire_numbers.
+        require(isinstance(s[name], list) and all(v is None or type(v) in (int, float) for v in s[name]),
+                f'invalid original release {name}')
+
+
 def raw_observation(raw):
     return dict(raw_mode=raw['ionization_mode'], raw_adduct=raw['adduct'],
                 precursor_mz=raw['precursor_mz'], mz=wire_numbers(raw['ms2_mzs']),
@@ -644,6 +670,11 @@ def historical_inputs(root, old, contract, split, receipts):
                 executed_generator_sha256=old['probe']['sha256']), files['measured']
 
 
+def validate_lane_scores(lane):
+    require(isinstance(lane, list) and all(isinstance(entry, list) and len(entry) == 3
+            and type(entry[1]) in (int, float) for entry in lane), 'invalid candidate lane score')
+
+
 def verify_cpu_candidates(directory, receipt, released, baseline):
     oid = receipt['query']['query_id']
     names = [f'{kind}_{oid}.json' for kind in ('pool', 'raw', 'structures')]
@@ -657,6 +688,8 @@ def verify_cpu_candidates(directory, receipt, released, baseline):
     require(all(type(record['query_id']) is int and record['query_id'] == oid for record in (pool, raw, recovered))
             and recovered['raw_sha256'] == hashes[names[1]] and pool['logits_sha256'] == hashes[logits],
             'CPU per-query output identity mismatch')
+    for lane in (pool['a_top25'], raw['a_top25'], raw['pubchem_shortlist']):
+        validate_lane_scores(lane)
     require(pool['a_top25'] == raw['a_top25'] == baseline['a_top25']
             and pool['source_pids'] == raw['source_pids'] and raw['pubchem_shortlist'] == baseline['pubchem_shortlist'],
             'CPU candidate lanes differ from release')
@@ -771,6 +804,7 @@ def bind_model_queries(m, root, split, queries, cfg, baseline):
             spec = dict(next(cursor))
             del spec['query_id']
             spectrum_features({k: spec[k] for k in ION_FIELDS}, ION_CONTRACT)
+            validate_release_numbers(original)
             require(all(original[k] == spec[k] for k in ('precursor_mz', 'ce_value', 'ce_unit'))
                     and all(wire_numbers(original[k]) == spec[k] for k in ('mz', 'intensity')),
                     'original release observation differs from model spectrum')
@@ -861,6 +895,9 @@ def blind_queries(m, root, split, physical_table=None):
                         and r['pool_ppm'] == 10 for r in source), 'candidate generation receipt/config mismatch')
         require(len(source) == len(seen) and {r['query_id'] for r in source} == seen,
                 'candidate generator query mismatch; emit explicit empty results')
+        for row in source:
+            validate_lane_scores(row['a_top25'])
+            validate_lane_scores(row['pubchem_shortlist'])
         contract = m.get('spectrum_contract', STRICT_CONTRACT)
         if contract == ION_CONTRACT:
             require(all(type(r['query_id']) is int for r in source), 'invalid baseline query ID')
@@ -910,24 +947,31 @@ def packed_query(q, contract=STRICT_CONTRACT):
                 graphs=[graph_features(c['smiles']) for c in items])
 
 
-def prepare(path, out):
-    m, root = manifest(path), path.parent
+def training_allocation(m, root):
     rows = jsonlines(checked(root, m['train_rows']))
     allocation = allocation_rows(root, m)
     require({r['row_id']: r['component_id'] for r in rows}
             == {i: c for i, (c, _, split) in allocation.items() if split == 'train'},
             'training components differ from independent physical allocation')
-    require(set(m['queries']) == {split for _, _, split in allocation.values() if split != 'train'},
-            'blind partitions differ from allocation')
-    table = data_path(m, root)
-    if m['purpose'] == 'production':
+    return rows, allocation
+
+
+def build_training_cache(m, root, rows, allocation, table, train_stage=False):
+    if train_stage:
+        check_native_membership(checked(root, m['native_members']), rows)
+        verify_training_authority(rows, checked(root, m['authority']))
+        count = 44112 if m['purpose'] == 'production' else read(checked(root, m['isolation']))['negative_pairs']
+        negatives = ordered_pair_keys(training_members(rows), checked(root, m['negatives']), count)
+    elif m['purpose'] == 'production':
         require(sha(table) == OFFICIAL_SHA, 'official physical train table SHA mismatch')
         require(sha(AUTHORITY) == AUTHORITY_SHA, 'official structure authority changed')
         native = checked(PREP, dict(path='train_rows.parquet',
                          sha256='b8601a8d458ce7670a61bf84db88d2c012983c533640813c6322595aefc4b3c3'))
         check_native_membership(native, rows)
         verify_training_authority(rows, AUTHORITY)
-    negatives = frozen_negatives(rows) if m['purpose'] == 'production' else mine_negatives(rows)
+        negatives = frozen_negatives(rows)
+    else:
+        negatives = mine_negatives(rows)
     contract = m.get('spectrum_contract', STRICT_CONTRACT)
     observations = {} if contract == ION_CONTRACT else None
     if observations is not None and m['purpose'] == 'fixture':
@@ -947,9 +991,163 @@ def prepare(path, out):
             require(len({c for c, _, part in allocation.values() if part == split}) == count,
                     f'invalid {split} component count')
         require(len(groups) >= CONFIG['batch'], 'incomplete production training cohorts')
+    metadata = dict(spectrum_contract=contract, observations=observations) if observations is not None else {}
+    return dict(**metadata, graphs=graphs, spectra=spectra, groups=dict(groups), negatives=negatives,
+                rows=[{k: r[k] for k in BIND} for r in rows])
+
+
+def train_manifest(path):
+    pin = TRAIN_RELEASES.get(path.resolve())
+    require(pin is not None, 'NO_GO: no independent training publication for manifest')
+    digest, publication, publication_sha = pin
+    m = json.loads(bound_bytes(path, digest))
+    pub = json.loads(bound_bytes(publication, publication_sha))
+    protocol = {'protocol', 'validation_scope', 'status', 'decision', 'historical_exposure',
+                'global_fresh_certified'}
+    require(set(m) == protocol | set(TRAIN_INPUTS) | {'schema', 'stage', 'purpose', 'spectrum_contract'}
+            and m['schema'] == 'own_graph_train_inputs_v1' and m['stage'] == 'prepare-train'
+            and m['purpose'] in ('production', 'fixture') and m['spectrum_contract'] == ION_CONTRACT,
+            'invalid training manifest fields, stage or purpose')
+    check_native_prep(m, pub)
+    require(pub.get('schema') == 'own_graph_train_publication_v1' and pub.get('stage') == m['stage']
+            and pub.get('purpose') == m['purpose'] and pub.get('manifest_path') == str(path.resolve())
+            and pub.get('manifest_sha256') == digest, 'independent training publication mismatch')
+    if m['purpose'] == 'production':
+        frozen = dict(train_data=OFFICIAL_SHA, authority=AUTHORITY_SHA, negatives=NEGATIVE_SHA,
+            native_members='b8601a8d458ce7670a61bf84db88d2c012983c533640813c6322595aefc4b3c3',
+            train_rows='3d6a17d1ff5779ca35d05ea74eb7a23eb6b382c907074fdda48d3cfea940fcdf',
+            allocation='df2614c4f84e47a18e649e7f15b6f4364b97a041a73c3e9d3ce5c4cdd19e1c60',
+            isolation='5b42a6864f0d367dd18e69a22abbc51838eeea0b0d4c5b1bf8dff7564eb97f11',
+            observations='0b2aa2d7bb0543a543f4787a0a79aa164325f33861d338be34e9e15eaf8dda65')
+        require(all(m[k]['sha256'] == v for k, v in frozen.items()), 'frozen training identity changed')
+    return m, publication_sha
+
+
+def check_train_proof(m, root, allocation):
+    proof = read(checked(root, m['isolation']))
+    checks = {'complete alias graph', 'all selected full aliases including intermediates',
+              'frozen draw order and arm counts', 'original query membership, order and minimum physical number',
+              'disjoint cohorts and mapped history', 'all frozen negative endpoints rank and formula'}
+    require(proof['component_basis'] == 'full_identity_graph_including_intermediate_nodes'
+            and checks <= set(proof['checks']), 'incomplete independent alias graph proof')
+    for key, names in [('split_intersections', ('train_dev', 'train_lockedtest', 'dev_lockedtest')),
+                       ('mapped_history_intersections', ('dev', 'lockedtest', 'train'))]:
+        counts = proof[key]
+        require(set(counts) == set(names) and all(type(v) is int and v == 0 for v in counts.values()),
+                'alias or mapped history crosses splits')
+    partitions = defaultdict(list)
+    for component, qid, split in allocation.values():
+        partitions[split].append((component, qid))
+    actual = {split: dict(rows=len(items), components=len({c for c, _ in items}))
+              for split, items in partitions.items()}
+    require(set(actual) == {'train', 'dev', 'lockedtest'} and actual == proof['splits'],
+            'independent split allocation counts differ')
+    if m['purpose'] == 'production':
+        require(actual['train'] == dict(rows=20005, components=8192)
+                and proof['cohort_components'] == dict(dev=dict(ood=128, control=128),
+                                                       lockedtest=dict(ood=512, control=512))
+                and all(len({qid for _, qid in partitions[s]}) == n
+                        for s, n in [('dev', 256), ('lockedtest', 1024)]),
+                'frozen training membership or evaluation draw differs')
+
+
+def raw_helper_hashes():
+    names = set('ADDUCT_VOCAB BIND CE_RAW EXTRA_CHARGES ION_CONTRACT ION_FIELDS PHYSICAL SPEC_FIELDS '
+                'STRICT_CONTRACT UNITS WIRE_MISSING ion_projection native_spectrum physical_rows '
+                'raw_observation require selected_ce signed_charge spectrum_fields wire_numbers'.split())
+    hashes = {}
+    for node in ast.parse(SOURCE.read_bytes()).body:
+        if isinstance(node, ast.FunctionDef):
+            name = node.name
+        elif isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+            name = node.targets[0].id
+        else:
+            continue
+        if name in names:
+            hashes[name] = hashlib.sha256(ast.dump(node, include_attributes=False).encode()).hexdigest()
+    require(set(hashes) == names, 'incomplete final raw helper identity')
+    return hashes
+
+
+def check_train_draft(m, root, rows, observations):
+    metadata = read(checked(root, m['draft_metadata']))
+    binding = metadata['binding']
+    draft = checked(root, m['observations'])
+    require(metadata['status'] == 'DRAFT_NOT_REGISTERED'
+            and metadata['official']['receipt_sha256'] == m['train_data']['sha256']
+            and metadata['train_rows']['sha256'] == m['train_rows']['sha256']
+            and metadata['output']['sha256'] == m['observations']['sha256']
+            and metadata['output']['bytes'] == draft.stat().st_size
+            and metadata['output']['rows'] == len(rows)
+            and binding['ast_sha256'] == raw_helper_hashes()
+            and binding['chem_sha256'] == sha(chem.__file__)
+            and binding['ion_contract'] == ION_CONTRACT and binding['observation_fields'] == sorted(ION_FIELDS)
+            and binding['official_columns'] == PHYSICAL + ['normalized_smiles'], 'draft physical/helper binding mismatch')
+    with draft.open() as source:
+        for line, row in zip(source, rows, strict=True):
+            actual = json.loads(line)
+            expected = observations[row['row_id']]
+            # JSON comparison also distinguishes booleans from numeric values.
+            require(json.dumps(actual, sort_keys=True, allow_nan=False) ==
+                    json.dumps(expected, sort_keys=True, allow_nan=False), 'draft differs from physical observation')
+
+
+def train_encoding():
+    return dict(contract=ION_CONTRACT, adduct_vocab=list(ADDUCT_VOCAB), ce_units=list(UNITS),
+                peak_limit=100, chem_sha256=sha(chem.__file__))
+
+
+def prepare_train(path, out):
+    from importlib.metadata import version
+    m, publication_sha = train_manifest(path)
+    root = path.parent
+    rows, allocation = training_allocation(m, root)
+    check_train_proof(m, root, allocation)
+    table = data_path(m, root)
+    require(sha(table) == m['train_data']['sha256'], 'training physical SHA mismatch')
+    pack = build_training_cache(m, root, rows, allocation, table, train_stage=True)
+    check_train_draft(m, root, rows, pack['observations'])
+    out.mkdir(parents=True, exist_ok=False)
+    cache = out/'training.pt'
+    torch.save(pack, cache)
+    sizes = [len(ids) for ids in pack['groups'].values()]
+    write(out/'TRAIN_INPUT_VERIFIED.json', dict(schema='own_graph_train_verified_v1', stage='TRAIN_INPUT_VERIFIED',
+          purpose=m['purpose'], manifest_sha256=sha(path), publication_sha256=publication_sha,
+          inputs={k: m[k]['sha256'] for k in TRAIN_INPUTS}, config=CONFIG, code_sha256=sha(SOURCE),
+          encoding=train_encoding(), rows=len(rows), components=len(sizes), historical_exposure='unknown',
+          global_fresh_certified=False, training=dict(**ref(cache), bytes=cache.stat().st_size),
+          sampling=dict(component='uniform_without_replacement', within_component='uniform_physical_row',
+                        ordered_members_sha256=m['train_rows']['sha256'], multiplicities=dict(Counter(sizes))),
+          environment=dict(python=platform.python_version(), packages={k: version(k) for k in
+                           ('torch', 'pyarrow', 'rdkit', 'numpy')})))
+
+
+def verified_train(path, receipt):
+    m, publication_sha = train_manifest(path)
+    v = read(receipt)
+    require(v.get('schema') == 'own_graph_train_verified_v1' and v.get('stage') == 'TRAIN_INPUT_VERIFIED'
+            and v.get('purpose') == m['purpose'] and v.get('manifest_sha256') == sha(path)
+            and v.get('publication_sha256') == publication_sha and v.get('code_sha256') == sha(SOURCE)
+            and v.get('config') == CONFIG and v.get('encoding') == train_encoding()
+            and v.get('inputs') == {k: m[k]['sha256'] for k in TRAIN_INPUTS}
+            and v['training']['path'] == 'training.pt', 'invalid training receipt identity')
+    cache = checked(receipt.parent, v['training'])
+    require(cache.stat().st_size == v['training']['bytes'], 'training cache size changed')
+    return v
+
+
+def prepare(path, out):
+    m, root = manifest(path), path.parent
+    rows, allocation = training_allocation(m, root)
+    require(set(m['queries']) == {split for _, _, split in allocation.values() if split != 'train'},
+            'blind partitions differ from allocation')
+    table = data_path(m, root)
+    training = build_training_cache(m, root, rows, allocation, table)
+    contract = m.get('spectrum_contract', STRICT_CONTRACT)
+    observations = training.get('observations')
     # Only label-free metadata and spectra enter these caches, including for the locked split.
     blind = {}
-    seen_row_ids = set(spectra)
+    seen_row_ids = set(training['spectra'])
     for split in m['queries']:
         require(split in ('dev', 'lockedtest'), 'unknown blind partition')
         queries = blind_queries(m, root, split, table if m['purpose'] == 'production' or contract == ION_CONTRACT else None)
@@ -973,9 +1171,7 @@ def prepare(path, out):
         seen_row_ids.update(ids)
     out.mkdir(parents=True, exist_ok=False)
     pack = out/'training.pt'
-    metadata = dict(spectrum_contract=contract, observations=observations) if observations is not None else {}
-    torch.save(dict(**metadata, graphs=graphs, spectra=spectra, groups=dict(groups), negatives=negatives,
-                    rows=[{k: r[k] for k in BIND} for r in rows]), pack)
+    torch.save(training, pack)
     qrefs = {}
     for split, queries in blind.items():
         qp = out/f'{split}_blind.pt'
@@ -983,7 +1179,7 @@ def prepare(path, out):
         qrefs[split] = ref(qp)
     write(out/'VERIFIED.json', dict(schema='own_graph_verified_v2' if observations is not None else 'own_graph_verified_v1',
           **({'spectrum_contract': contract} if observations is not None else {}), purpose=m['purpose'],
-          manifest_sha256=sha(path), code_sha256=sha(SOURCE), config=CONFIG, rows=len(rows), anchors=len(groups),
+          manifest_sha256=sha(path), code_sha256=sha(SOURCE), config=CONFIG, rows=len(rows), anchors=len(training['groups']),
           training=ref(pack), blind=qrefs, blind_counts={s: len(q) for s, q in blind.items()}))
 
 
@@ -1405,13 +1601,14 @@ def score(path, out, split):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='action', required=True)
-    for action in ('prepare', 'train', 'rank', 'score'):
+    for action in ('prepare', 'prepare-train', 'probe-train', 'train', 'rank', 'score'):
         p = sub.add_parser(action)
         p.add_argument('--manifest', type=Path, required=True)
         p.add_argument('--output', type=Path, required=True, help='new directory, or new JSON file for score')
-        if action == 'train':
+        if action in ('train', 'probe-train'):
             p.add_argument('--verified', type=Path, required=True)
             p.add_argument('--gpu-approval', type=Path, required=True)
+        if action == 'train':
             p.add_argument('--probe-five-minutes', action='store_true')
         if action == 'rank':
             p.add_argument('--verified', type=Path)
@@ -1424,6 +1621,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.action == 'prepare':
         prepare(args.manifest, args.output)
+    elif args.action == 'prepare-train':
+        prepare_train(args.manifest, args.output)
+    elif args.action == 'probe-train':
+        probe_train(args.manifest, args.verified, args.gpu_approval, args.output)
     elif args.action == 'train':
         train(args.manifest, args.verified, args.gpu_approval, args.output, args.probe_five_minutes)
     elif args.action == 'rank':
