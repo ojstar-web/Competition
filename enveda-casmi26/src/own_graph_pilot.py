@@ -1211,7 +1211,14 @@ def supervise_probe_group(argv, wall_seconds, rss_mib, interval, monitor):
     finally:
         # Keep the leader unreaped until the signal, so its PID/PGID cannot be recycled.
         os.killpg(proc.pid, signal.SIGKILL)
-        proc.wait()
+        try:
+            # WNOWAIT keeps the PGID pinned while descendants finish handling SIGKILL.
+            cleanup_deadline = time.monotonic() + 1
+            while group_rss(proc.pid)[1]:
+                require(time.monotonic() < cleanup_deadline, 'probe group cleanup timed out')
+                time.sleep(.01)
+        finally:
+            proc.wait()
     return dict(pid=proc.pid, sample_interval_seconds=interval, samples=samples,
                 elapsed_seconds=time.monotonic()-start, sampled_group_rss_peak_bytes=peak, budget_verified=False)
 
