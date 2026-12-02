@@ -2025,46 +2025,46 @@ def score(path, out, split):
                 require(sources[q['query_id']] == (result['row_ids'], result['row_sources']),
                         'ranked physical sources differ from verified cache')
             by_id[q['query_id']] = q, result
-    rows = reader.load('manifest', 'allocation', path.parent, m['allocation'], 'lines')
-    components = {qid: comp for comp, qid, part in allocation_rows(path.parent, m, rows=rows).values() if part == 'dev'}
-    require(set(by_id) == set(components), 'development allocation differs from rankings')
-    comparators = {}
-    refs = m.get('dev_comparators', {})
-    for name in ('v80', 'x1full'):
-        comp = {}
-        if name in refs:
-            for row in reader.load('manifest', name, path.parent, refs[name], 'lines'):
-                qid = row['query_id']
-                require(qid in by_id and qid not in comp and set(row['scores']) <= set(by_id[qid][1]['baseline_keys']),
-                        'invalid reference candidate identities')
-                comp[qid] = row['scores']
-        comparators[name] = comp
-    stats = reader.load('release', 'stats', path.parent, dict(path=str(STATS), sha256=STATS_SHA), 'module')
-    labels = reader.open_labels(dict(manifest_sha256=manifest_sha, code_sha256=code_sha, ranked_sha256=ranked_sha,
-                                     rankings_sha256=r['rankings']['sha256'], labels_sha256=label_sha))
-    require(len(labels) == len(queries) and {l['query_id'] for l in labels} == set(by_id), 'dev label ids mismatch')
-    grouped = defaultdict(lambda: defaultdict(list))
-    comparisons = defaultdict(list)
-    arms = {}
-    for l in labels:
-        q, result = by_id[l['query_id']]
-        truth, group, arm = l['truth_key'], components[l['query_id']], l['arm']
-        require(arm in ('ood', 'control') and arms.setdefault(group, arm) == arm and re.fullmatch('[A-Z]{14}', truth),
-                'invalid development arm or label')
-        comparisons[group].append((q, result))
-        def rr(keys):
-            return 1/(1+keys.index(truth)) if truth in keys else 0.
-        a, b = rr(result['ranked_keys']), rr(result['baseline_keys'])
-        grouped[arm][group].append((a, b, int(bool(a))))
-    if m['purpose'] == 'production':
-        require({arm: len(groups) for arm, groups in grouped.items()} == {'ood': 128, 'control': 128},
-                'development label cohort differs from the approved release')
-    diagnostics = {name: centered_correlation(comparisons, comp) for name, comp in comparators.items()}
-    return dict(split='dev', purpose=m['purpose'], queries=len(queries), rankings_sha256=r['rankings']['sha256'],
-                labels_sha256=label_sha, without_candidates=sum(not q['candidates'] for q in queries),
-                arms={arm: arm_metrics(rows, stats) for arm, rows in grouped.items()}, correlations=diagnostics,
-                correlation_gate=all(d['rho'] is not None and abs(d['rho']) <= .80 for d in diagnostics.values()),
-                independence='unverified')
+        rows = reader.load('manifest', 'allocation', path.parent, m['allocation'], 'lines')
+        components = {qid: comp for comp, qid, part in allocation_rows(path.parent, m, rows=rows).values() if part == 'dev'}
+        require(set(by_id) == set(components), 'development allocation differs from rankings')
+        comparators = {}
+        refs = m.get('dev_comparators', {})
+        for name in ('v80', 'x1full'):
+            comp = {}
+            if name in refs:
+                for row in reader.load('manifest', name, path.parent, refs[name], 'lines'):
+                    qid = row['query_id']
+                    require(qid in by_id and qid not in comp and set(row['scores']) <= set(by_id[qid][1]['baseline_keys']),
+                            'invalid reference candidate identities')
+                    comp[qid] = row['scores']
+            comparators[name] = comp
+        stats = reader.load('release', 'stats', path.parent, dict(path=str(STATS), sha256=STATS_SHA), 'module')
+        labels = reader.open_labels(dict(manifest_sha256=manifest_sha, code_sha256=code_sha, ranked_sha256=ranked_sha,
+                                         rankings_sha256=r['rankings']['sha256'], labels_sha256=label_sha))
+        require(len(labels) == len(queries) and {l['query_id'] for l in labels} == set(by_id), 'dev label ids mismatch')
+        grouped = defaultdict(lambda: defaultdict(list))
+        comparisons = defaultdict(list)
+        arms = {}
+        for l in labels:
+            q, result = by_id[l['query_id']]
+            truth, group, arm = l['truth_key'], components[l['query_id']], l['arm']
+            require(arm in ('ood', 'control') and arms.setdefault(group, arm) == arm and re.fullmatch('[A-Z]{14}', truth),
+                    'invalid development arm or label')
+            comparisons[group].append((q, result))
+            def rr(keys):
+                return 1/(1+keys.index(truth)) if truth in keys else 0.
+            a, b = rr(result['ranked_keys']), rr(result['baseline_keys'])
+            grouped[arm][group].append((a, b, int(bool(a))))
+        if m['purpose'] == 'production':
+            require({arm: len(groups) for arm, groups in grouped.items()} == {'ood': 128, 'control': 128},
+                    'development label cohort differs from the approved release')
+        diagnostics = {name: centered_correlation(comparisons, comp) for name, comp in comparators.items()}
+        return dict(split='dev', purpose=m['purpose'], queries=len(queries), rankings_sha256=r['rankings']['sha256'],
+                    labels_sha256=label_sha, without_candidates=sum(not q['candidates'] for q in queries),
+                    arms={arm: arm_metrics(rows, stats) for arm, rows in grouped.items()}, correlations=diagnostics,
+                    correlation_gate=all(d['rho'] is not None and abs(d['rho']) <= .80 for d in diagnostics.values()),
+                    independence='unverified')
 
 
 def main(argv=None):
