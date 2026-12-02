@@ -688,6 +688,7 @@ def historical_inputs(root, old, contract, split, receipts, reader=None):
     verified = load('verification')['artifacts_sha256']
     freeze = load('freeze')
     probe = load('probe', 'check')
+    probe_key = str(probe if reader is not None else probe.resolve())
     require(old['verification']['sha256'] == contract['previous'] and
             verified['FREEZE.json'] == old['freeze']['sha256'] and freeze['labels_opened'] is False and
             freeze['split'] == split, 'historical candidate verification mismatch')
@@ -700,7 +701,7 @@ def historical_inputs(root, old, contract, split, receipts, reader=None):
             all(binding['input_sha256'][k] == v for k, v in inputs.items()) and
             cfg['input_binding_sha256'] == old['input_binding']['sha256'] and
             contract['original_config'] == old['effective_config']['sha256'] and
-            probe.name == 'probe.py' and cfg['source_sha256'][str(probe.resolve())] == old['probe']['sha256'],
+            probe.name == 'probe.py' and cfg['source_sha256'][probe_key] == old['probe']['sha256'],
             'historical candidate execution identity mismatch')
     queries = load('queries')
     require([q['query_id'] for q in queries] == freeze['ids_in_order'] and
@@ -1830,6 +1831,7 @@ def blind_input(parent, role, root, binding, kind='json', qid=None, *, reader=No
 
 
 class ScoreInputs:
+    """Per-call grants from the independent v2 publication, separate from producer pointers."""
     def __init__(self, release, release_entry):
         self.release = release
         self.release_sha = release_entry['sha256']
