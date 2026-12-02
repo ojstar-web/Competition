@@ -52,7 +52,15 @@ BIND = ('row_id', 'smiles', 'score_key', 'identity_group', 'component_id', 'sour
 
 # Independent publications. No real protocol or development-label release has been enrolled.
 # Keys are absolute manifest paths. Fixture tests install synthetic pins in process only.
-TRAIN_RELEASES = {}
+TRAIN_RELEASES = {
+    Path('/home/yuanyn/jyx/Competition/EnvedaCASMI2026/outputs/own_graph_release_20261202_01/preparer/train_projection/'
+         'train_inputs.json'): (
+        '4ff9f6632b7e40871b78a0dc4b87191c2b84e930f23a30529958c7d28c81742c',
+        Path('/home/yuanyn/jyx/Competition/EnvedaCASMI2026/outputs/own_graph_release_20261202_01/preparer/train_projection/'
+             'publication.json'),
+        '3f066a36c2b5171b27da2e302c92526287f396ec9ec4adbf300f172003c67e0f',
+    ),
+}
 # Read-only for pilot processes. The independent preparer publishes one record per input manifest.
 TRAIN_CUSTODY = ROOT/'outputs/own_graph_train_custody'
 BASELINE_SHA = '6ca77ff438fba8804bcf966cecd48189ad3ee908418bfd6e367a4480d3564ea9'
