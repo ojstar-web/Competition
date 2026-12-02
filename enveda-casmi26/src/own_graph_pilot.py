@@ -5,8 +5,9 @@ import argparse
 import ast
 from collections import Counter, defaultdict
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
-from functools import lru_cache
+from functools import lru_cache, partial
 import hashlib
 import io
 import json
@@ -32,8 +33,37 @@ from torch.nn import functional as F
 from torch.nn.utils.rnn import pad_sequence
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'outputs/fold0_fp_prior_validation_20261110_01/inputs/casmi26-v3-models/code'))
-from casmi import chem
+CHEM_PATH = ROOT/'outputs/fold0_fp_prior_validation_20261110_01/inputs/casmi26-v3-models/code/casmi/chem.py'
+CHEM_SHA = '99474f23d8a67040b0c0f8c70e73592a6f7f656f50103e350ca473451e2169f1'
+BASELINE_PATH = ROOT/'src/baseline.py'
+_score_chemistry = ContextVar('score_chemistry', default=None)
+
+
+@lru_cache(maxsize=1)
+def training_chem():
+    return module_from_bytes(CHEM_PATH, CHEM_PATH.read_bytes())
+
+
+class _Chemistry:
+    # Ordered model columns from CHEM_SHA. The score gate can start without importing project code.
+    ADDUCT_LIST = (
+        '[M+H]+', '[M+NH4]+', '[M-H2O+H]+', '[M-2H2O+H]+', '[M+Na]+', '[M+K]+', '[M-H]-', '[M-H2O-H]-',
+        '[M+CH2O2-H]-', '[M+Cl]-', '[M+Li]+', '[M-H2O]+', '[M]+', '[M+2H]2+', '[M+3H]3+', '[M+H+Na]2+',
+        '[M+HNa]2+', '[M+2Na]2+', '[M+2Na-H]+', '[M+Ca]2+', '[M+CH3OH+H]+', '[M+CH3CN+H]+',
+        '[M+CH3CN+Na]+', '[M+C2H4N]+', '[M+CH5O]+', '[M-H2N]+', '[M-NH3+H]+', '[M-H5O3]+', '[M-CH3]+',
+        '[M+H-CH3]+', '[M-2H]-', '[M-2H]2-', '[M-H2]2-', '[M]-', '[M+HCOO]-', '[M+C2H4O2-H]-',
+        '[M+CH3COO]-', '[M+Br]-', '[M+Na-2H]-', '[M+K-2H]-', '[M+Na-H2]-', '[M+K-H2]-', '[M-CH3]-',
+        '[M-C3H6NO2]-', '[M+C2F3O2]-', '[M+CF3COO]-', '[2M+H]+', '[2M+Na]+', '[2M+K]+', '[2M+NH4]+',
+        '[2M+Ca]2+', '[2M-H]-', '[2M+CH2O2-H]-', '[2M+C2H4O2-H]-', '[2M+Na-2H]-', '[2M+Cl]-',
+        '[3M+H]+', '[3M+Na]+', '[3M-H]-', '<unk>',
+    )
+
+    def __getattr__(self, name):
+        scope = _score_chemistry.get()
+        return getattr(training_chem() if scope is None else scope[0], name)
+
+
+chem = _Chemistry()
 
 CONFIG = dict(seed=20261202, batch=32, steps=2000, temperature=.1, lr=3e-4, wd=.01)
 OFFICIAL_SHA = '9423f90ec08b941a9646b535bf0606183e86ff0c5a297978f5a70693d41bcd98'
@@ -145,10 +175,11 @@ def manifest(path):
     require(pin is not None, 'NO_GO: no independent blind preparation receipt for manifest')
     digest, receipt, receipt_sha = pin
     m = json.loads(bound_bytes(path, digest))
-    return validate_manifest(m, json.loads(bound_bytes(receipt, receipt_sha)), digest)
+    validate_manifest_header(m)
+    return validate_publication(m, json.loads(bound_bytes(receipt, receipt_sha)), digest)
 
 
-def validate_manifest(m, publication, digest):
+def validate_manifest_header(m):
     require(m.get('status') == 'CPU_READY', 'CPU_READY manifest required')
     require(m.get('purpose') in ('fixture', 'production') and
             (m.get('schema') == 'own_graph_v3' or
@@ -166,6 +197,9 @@ def validate_manifest(m, publication, digest):
     if m['purpose'] == 'fixture':
         fields.add('dev_labels')
     require(set(m) <= fields, 'unexpected blind manifest fields')
+
+
+def validate_publication(m, publication, digest):
     check_native_prep(m, publication)
     require(publication['manifest_sha256'] == digest and publication['purpose'] == m['purpose']
             and publication['authority_sha256'] == AUTHORITY_SHA
@@ -209,20 +243,29 @@ def allocation_rows(root, m, *, rows=None):
     return by_row
 
 
-@lru_cache(maxsize=32768)
-def molecule(smiles):
+def canonical_molecule(smiles, chemistry, baseline):
     import rdkit
     from rdkit import Chem
     from rdkit.Chem import rdMolDescriptors
-    from baseline import TAUTOMERS, canonical_key
 
     require(rdkit.__version__ == '2026.03.3', 'use the project canonicalization environment')
-    key = canonical_key(smiles)
-    require(key and key == chem.score_key(smiles), 'unresolved official score key')
+    key = baseline.canonical_key(smiles)
+    require(key and key == chemistry.score_key(smiles), 'unresolved official score key')
     mol = Chem.MolFromSmiles(smiles)
     Chem.RemoveStereochemistry(mol)
-    mol = TAUTOMERS.Canonicalize(mol)
+    mol = baseline.TAUTOMERS.Canonicalize(mol)
     return key, rdMolDescriptors.CalcMolFormula(mol), mol
+
+
+@lru_cache(maxsize=32768)
+def training_molecule(smiles):
+    import baseline
+    return canonical_molecule(smiles, training_chem(), baseline)
+
+
+def molecule(smiles):
+    scope = _score_chemistry.get()
+    return training_molecule(smiles) if scope is None else scope[1](smiles)
 
 
 def check_isolation(rows):
@@ -1867,6 +1910,8 @@ class ScoreInputs:
         self.used.add((parent, role, qid))
         if kind == 'check':
             return path
+        if kind == 'bytes':
+            return data
         if kind == 'table':
             return io.BytesIO(data)
         if kind == 'lines':
@@ -1892,6 +1937,25 @@ class ScoreInputs:
         return [json.loads(line) for line in io.BytesIO(snapshot_bytes(doc['labels']))]
 
 
+@contextmanager
+def score_chemistry(reader, root):
+    def source(role, path, digest):
+        return reader.load('release', role, root, dict(path=str(path), sha256=digest), 'bytes')
+
+    chem_source = source('chem', CHEM_PATH, CHEM_SHA)
+    baseline_source = source('baseline', BASELINE_PATH, BASELINE_SHA)
+    chemistry = module_from_bytes(CHEM_PATH, chem_source)
+    baseline = module_from_bytes(BASELINE_PATH, baseline_source)
+    require(tuple(chemistry.ADDUCT_LIST) == chem.ADDUCT_LIST, 'project adduct vocabulary changed')
+    # Score candidates can repeat, but approvals and cached identities belong to this release only.
+    lookup = lru_cache(maxsize=32768)(partial(canonical_molecule, chemistry=chemistry, baseline=baseline))
+    token = _score_chemistry.set((chemistry, lookup))
+    try:
+        yield
+    finally:
+        _score_chemistry.reset(token)
+
+
 def development_release(path, blind):
     digest, publication, receipt_sha = blind
     pin = DEV_RELEASES.get((path, digest))
@@ -1905,7 +1969,8 @@ def development_release(path, blind):
     def load(role, target, expected):
         return reader.load('release', role, path.parent, dict(path=str(target), sha256=expected))
     m = load('manifest', path, digest)
-    validate_manifest(m, load('publication', publication, receipt_sha), digest)
+    validate_manifest_header(m)
+    validate_publication(m, load('publication', publication, receipt_sha), digest)
     require(release['purpose'] == m['purpose'] and release['allocation_sha256'] == m['allocation']['sha256']
             and release['query_sha256'] == m['queries']['dev']['sha256'], 'development release scope mismatch')
     if 'dev_labels' in m:
@@ -1947,18 +2012,19 @@ def score(path, out, split):
     else:
         require(r.get('fixture_seed') == CONFIG['seed'], 'missing fixture provenance')
     records = reader.load('ranked', 'rankings', out, r['rankings'], 'lines')
-    queries = blind_queries(m, path.parent, split, reader=reader)
-    require(len(records) == len(queries), 'candidate query count changed')
-    by_id = {}
-    for result, q in zip(records, queries):
-        keys, formulas = candidate_fields(q['candidates'])
-        require(result['query_id'] == q['query_id'] and result['row_ids'] == [s['row_id'] for s in q['spectra']]
-                and result['baseline_keys'] == keys and result['ranked_keys'] == permute(keys, formulas, result['scores']),
-                'candidate permutation or physical query identity changed')
-        if m['purpose'] == 'production':
-            require(sources[q['query_id']] == (result['row_ids'], result['row_sources']),
-                    'ranked physical sources differ from verified cache')
-        by_id[q['query_id']] = q, result
+    with score_chemistry(reader, path.parent):
+        queries = blind_queries(m, path.parent, split, reader=reader)
+        require(len(records) == len(queries), 'candidate query count changed')
+        by_id = {}
+        for result, q in zip(records, queries):
+            keys, formulas = candidate_fields(q['candidates'])
+            require(result['query_id'] == q['query_id'] and result['row_ids'] == [s['row_id'] for s in q['spectra']]
+                    and result['baseline_keys'] == keys and result['ranked_keys'] == permute(keys, formulas, result['scores']),
+                    'candidate permutation or physical query identity changed')
+            if m['purpose'] == 'production':
+                require(sources[q['query_id']] == (result['row_ids'], result['row_sources']),
+                        'ranked physical sources differ from verified cache')
+            by_id[q['query_id']] = q, result
     rows = reader.load('manifest', 'allocation', path.parent, m['allocation'], 'lines')
     components = {qid: comp for comp, qid, part in allocation_rows(path.parent, m, rows=rows).values() if part == 'dev'}
     require(set(by_id) == set(components), 'development allocation differs from rankings')
