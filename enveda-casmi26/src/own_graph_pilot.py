@@ -17,6 +17,7 @@ import platform
 import random
 import re
 import signal
+import stat
 import statistics
 import subprocess
 import sys
@@ -136,10 +137,7 @@ def payload_lines(root, binding):
 
 
 def frozen_module(path, digest):
-    module = ModuleType(path.stem)
-    module.__file__ = str(path)
-    exec(compile(bound_bytes(path, digest), str(path), 'exec'), module.__dict__)
-    return module
+    return module_from_bytes(path, bound_bytes(path, digest))
 
 
 def manifest(path):
@@ -147,6 +145,10 @@ def manifest(path):
     require(pin is not None, 'NO_GO: no independent blind preparation receipt for manifest')
     digest, receipt, receipt_sha = pin
     m = json.loads(bound_bytes(path, digest))
+    return validate_manifest(m, json.loads(bound_bytes(receipt, receipt_sha)), digest)
+
+
+def validate_manifest(m, publication, digest):
     require(m.get('status') == 'CPU_READY', 'CPU_READY manifest required')
     require(m.get('purpose') in ('fixture', 'production') and
             (m.get('schema') == 'own_graph_v3' or
@@ -164,7 +166,6 @@ def manifest(path):
     if m['purpose'] == 'fixture':
         fields.add('dev_labels')
     require(set(m) <= fields, 'unexpected blind manifest fields')
-    publication = json.loads(bound_bytes(receipt, receipt_sha))
     check_native_prep(m, publication)
     require(publication['manifest_sha256'] == digest and publication['purpose'] == m['purpose']
             and publication['authority_sha256'] == AUTHORITY_SHA
@@ -191,9 +192,9 @@ def check_native_prep(m, publication):
                 'native prep decision/scope did not authorize exploratory CPU prepare')
 
 
-def allocation_rows(root, m):
+def allocation_rows(root, m, *, rows=None):
     by_row, owners, query_groups = {}, {}, {}
-    for r in payload_lines(root, m['allocation']):
+    for r in (payload_lines(root, m['allocation']) if rows is None else rows):
         require(set(r) == {'row_id', 'component_id', 'query_id', 'split'}, 'unexpected blind allocation fields')
         row, component, qid, split = (r[k] for k in ('row_id', 'component_id', 'query_id', 'split'))
         require(isinstance(component, str) and str(UUID(component)) == component and UUID(component).version == 4,
@@ -681,11 +682,12 @@ def make_model_sidecar(physical_table, queries, split, inputs):
                 spectra=[dict(rows[i], query_id=qid, row_id=i) for qid, i in pairs])
 
 
-def historical_inputs(root, old, contract, split, receipts):
-    files = {k: checked(root, old[k]) for k in ('verification', 'freeze', 'queries', 'measured',
-                                                'input_binding', 'effective_config', 'probe')}
-    verified = read(files['verification'])['artifacts_sha256']
-    freeze = read(files['freeze'])
+def historical_inputs(root, old, contract, split, receipts, reader=None):
+    def load(role, kind='json'):
+        return blind_input('frozen33', role, root, old[role], kind, reader=reader)
+    verified = load('verification')['artifacts_sha256']
+    freeze = load('freeze')
+    probe = load('probe', 'check')
     require(old['verification']['sha256'] == contract['previous'] and
             verified['FREEZE.json'] == old['freeze']['sha256'] and freeze['labels_opened'] is False and
             freeze['split'] == split, 'historical candidate verification mismatch')
@@ -693,14 +695,14 @@ def historical_inputs(root, old, contract, split, receipts):
     inputs = {'measured.parquet': old['measured']['sha256'], 'queries.json': old['queries']['sha256']}
     shared = dict(inputs, **{'input_binding.json': old['input_binding']['sha256'],
                              'effective_config.json': old['effective_config']['sha256']})
-    binding, cfg = read(files['input_binding']), read(files['effective_config'])
+    binding, cfg = load('input_binding'), load('effective_config')
     require(all(verified[k] == frozen[k] == v for k, v in shared.items()) and binding['split'] == split and
             all(binding['input_sha256'][k] == v for k, v in inputs.items()) and
             cfg['input_binding_sha256'] == old['input_binding']['sha256'] and
             contract['original_config'] == old['effective_config']['sha256'] and
-            files['probe'].name == 'probe.py' and cfg['source_sha256'][str(files['probe'].resolve())] == old['probe']['sha256'],
+            probe.name == 'probe.py' and cfg['source_sha256'][str(probe.resolve())] == old['probe']['sha256'],
             'historical candidate execution identity mismatch')
-    queries = read(files['queries'])
+    queries = load('queries')
     require([q['query_id'] for q in queries] == freeze['ids_in_order'] and
             len(queries) == len(receipts) and set(freeze['ids_in_order']) == set(receipts),
             'historical candidate query membership mismatch')
@@ -713,7 +715,7 @@ def historical_inputs(root, old, contract, split, receipts):
                 'historical per-query candidate receipt mismatch')
     return dict(verification_sha256=old['verification']['sha256'], freeze_sha256=old['freeze']['sha256'],
                 candidate_queries_sha256=inputs['queries.json'], measured_sha256=inputs['measured.parquet'],
-                executed_generator_sha256=old['probe']['sha256']), files['measured']
+                executed_generator_sha256=old['probe']['sha256']), load('measured', 'table')
 
 
 def validate_lane_scores(lane):
@@ -721,16 +723,18 @@ def validate_lane_scores(lane):
             and type(entry[1]) in (int, float) for entry in lane), 'invalid candidate lane score')
 
 
-def verify_cpu_candidates(directory, receipt, released, baseline):
+def verify_cpu_candidates(directory, receipt, released, baseline, reader=None):
     oid = receipt['query']['query_id']
     names = [f'{kind}_{oid}.json' for kind in ('pool', 'raw', 'structures')]
     logits = f'z_{oid}.npy'
     auxiliary = [logits, 'claim.json', 'raw_sha.json', 'recovery.json']
     hashes = receipt.get('files')
     require(isinstance(hashes, dict) and set(hashes) == set(names + auxiliary), 'invalid CPU per-query files')
+    def load(name, kind):
+        return blind_input('receipt', name, directory, dict(path=name, sha256=hashes[name]), kind, oid, reader=reader)
     for name in auxiliary:
-        require(sha(directory / name) == hashes[name], f'SHA mismatch: {directory / name}')
-    pool, raw, recovered = [json.loads(bound_bytes(directory / name, hashes[name])) for name in names]
+        load(name, 'check')
+    pool, raw, recovered = [load(name, 'bound_json') for name in names]
     require(all(type(record['query_id']) is int and record['query_id'] == oid for record in (pool, raw, recovered))
             and recovered['raw_sha256'] == hashes[names[1]] and pool['logits_sha256'] == hashes[logits],
             'CPU per-query output identity mismatch')
@@ -767,15 +771,15 @@ def verify_cpu_candidates(directory, receipt, released, baseline):
             'CPU candidate projection differs from release')
 
 
-def bind_model_queries(m, root, split, queries, cfg, baseline):
+def bind_model_queries(m, root, split, queries, cfg, baseline, reader=None):
     # The worker reads a native queries.json and measured.parquet. The release
     # query is a separate serialization, and may use an independent opaque ID.
     execution = m['candidate_execution'][split]
-    native = read(checked(root, execution['queries']))
-    binding = read(checked(root, execution['input_binding']))
-    effective = read(checked(root, execution['effective_config']))
-    contract = read(checked(root, execution['contract']))
-    measured = checked(root, execution['measured'])
+    native = blind_input('execution', 'queries', root, execution['queries'], reader=reader)
+    binding = blind_input('execution', 'input_binding', root, execution['input_binding'], reader=reader)
+    effective = blind_input('execution', 'effective_config', root, execution['effective_config'], reader=reader)
+    contract = blind_input('execution', 'contract', root, execution['contract'], reader=reader)
+    measured = blind_input('execution', 'measured', root, execution['measured'], 'table', reader=reader)
     inputs = {'queries.json': execution['queries']['sha256'], 'measured.parquet': execution['measured']['sha256']}
     shared = dict(inputs, **{'input_binding.json': execution['input_binding']['sha256'],
                               'effective_config.json': execution['effective_config']['sha256']})
@@ -795,7 +799,7 @@ def bind_model_queries(m, root, split, queries, cfg, baseline):
                   release_feature_sha256=cfg['feature_table']['sha256'],
                   candidate_queries_sha256=inputs['queries.json'], measured_sha256=inputs['measured.parquet'],
                   execution_contract_sha256=execution['contract']['sha256'])
-    sidecar = read(checked(root, m['model_spectra'][split]))
+    sidecar = blind_input('manifest', 'model_spectra', root, m['model_spectra'][split], reader=reader)
     require(set(sidecar) == {'schema', 'split', 'inputs', 'spectra'} and sidecar['schema'] == ION_CONTRACT
             and sidecar['split'] == split, 'model sidecar schema mismatch')
 
@@ -812,7 +816,9 @@ def bind_model_queries(m, root, split, queries, cfg, baseline):
                 'invalid native candidate query')
         receipt_binding = receipts[str(entry['query_id'])]
         path = root / receipt_binding['path']
-        receipt = json.loads(bound_bytes(path, receipt_binding['sha256']))
+        receipt = blind_input('execution', 'receipt', root, receipt_binding, 'bound_json', qid=entry['query_id'], reader=reader)
+        if reader is not None:
+            path = Path(reader.entry('execution', 'receipt', entry['query_id'])['path'])
         # Nested query/row/draw IDs must retain their JSON integer type.
         require(json.dumps(receipt['query'], sort_keys=True) == json.dumps(entry, sort_keys=True)
                 and receipt['contract_sha256'] == execution['contract']['sha256']
@@ -827,7 +833,7 @@ def bind_model_queries(m, root, split, queries, cfg, baseline):
     require(bool(historical) == ('previous' in contract) == ('frozen33' in execution),
             'missing or unexpected historical execution bindings')
     if historical:
-        source['frozen33'], old_measured = historical_inputs(root, execution['frozen33'], contract, split, historical)
+        source['frozen33'], old_measured = historical_inputs(root, execution['frozen33'], contract, split, historical, reader)
     require(sidecar['inputs'] == source, 'model sidecar input binding mismatch')
     expected = [(q['query_id'], s['row_id']) for q in queries for s in q['spectra']]
     model = sidecar['spectra']
@@ -844,7 +850,7 @@ def bind_model_queries(m, root, split, queries, cfg, baseline):
         native_ids[q['query_id']] = oid
         if oid in new_cpu:
             directory, receipt = new_cpu[oid]
-            verify_cpu_candidates(directory, receipt, q['candidates'], baseline[q['query_id']])
+            verify_cpu_candidates(directory, receipt, q['candidates'], baseline[q['query_id']], reader)
         spectra = []
         for original in q['spectra']:
             spec = dict(next(cursor))
@@ -909,8 +915,8 @@ def validate_features(path, queries, physical_table=None, contract=STRICT_CONTRA
                 'physical generator feature values mismatch')
 
 
-def blind_queries(m, root, split, physical_table=None):
-    queries = jsonlines(checked(root, m['queries'][split]))
+def blind_queries(m, root, split, physical_table=None, *, reader=None):
+    queries = blind_input('manifest', 'queries', root, m['queries'][split], 'lines', reader=reader)
     seen, seen_rows = set(), set()
     for q in queries:
         require(set(q) == {'query_id', 'spectra', 'candidates'} and type(q['query_id']) is int
@@ -923,18 +929,19 @@ def blind_queries(m, root, split, physical_table=None):
             seen_rows.add(s['row_id'])
         candidate_fields(q['candidates'])
     if m['purpose'] == 'production' or 'generation' in m:
-        source = jsonlines(checked(root, m['baseline_candidates'][split]))
-        generation = read(checked(root, m['generation'][split]))
-        cfg = read(checked(root, generation['run_config']))
-        features = checked(root, cfg['feature_table'])
-        adapter = checked(root, cfg['effective_generator'])
+        source = blind_input('manifest', 'baseline_candidates', root, m['baseline_candidates'][split], 'lines', reader=reader)
+        generation = blind_input('manifest', 'generation', root, m['generation'][split], reader=reader)
+        cfg = blind_input('generation', 'run_config', root, generation['run_config'], reader=reader)
+        features = blind_input('run_config', 'feature_table', root, cfg['feature_table'], 'table', reader=reader)
+        adapter = blind_input('run_config', 'effective_generator', root, cfg['effective_generator'], 'check', reader=reader)
+        blind_input('generation', 'generator', root, dict(path=str(GENERATOR), sha256=GENERATOR_SHA), 'check', reader=reader)
         require(generation['completed'] is True and generation['labels_opened'] is False
                 and generation['fold'] == 'fold1' and generation['split'] == cfg['split'] == split
                 and generation['candidate_sha256'] == m['baseline_candidates'][split]['sha256']
                 and generation['queries_sha256'] == m['queries'][split]['sha256']
-                and generation['upstream_sha256'] == GENERATOR_SHA == sha(GENERATOR)
+                and generation['upstream_sha256'] == GENERATOR_SHA
                 and generation['executed_generator_sha256'] == cfg['effective_generator']['sha256'] != GENERATOR_SHA
-                and adapter.is_file() and generation['policy_sha256'] == POLICY_SHA
+                and (reader is not None or adapter.is_file()) and generation['policy_sha256'] == POLICY_SHA
                 and cfg['mass_window_ppm'] == 10 and cfg['fallback_30ppm'] is False
                 and cfg['policy'] == 'alternate2_1' and generation['skipped'] == []
                 and all(set(r) == {'query_id', 'pool_ppm', 'a_top25', 'pubchem_shortlist'}
@@ -947,10 +954,17 @@ def blind_queries(m, root, split, physical_table=None):
         contract = m.get('spectrum_contract', STRICT_CONTRACT)
         if contract == ION_CONTRACT:
             require(all(type(r['query_id']) is int for r in source), 'invalid baseline query ID')
-            queries = bind_model_queries(m, root, split, queries, cfg, {r['query_id']: r for r in source})
+            queries = bind_model_queries(m, root, split, queries, cfg, {r['query_id']: r for r in source}, reader)
         validate_features(features, queries, physical_table, contract)
         pool = root / cfg['ruler2_pool']
-        audit = read(checked(root, cfg['pool_audit']))
+        if reader is not None:
+            meta = reader.entry('pool_audit', 'pool_meta.parquet')
+            approved_pool = Path(meta['path']).parent
+            require(cfg['ruler2_pool'] == meta['pool_directory']
+                    and cfg['ruler2_pool'] in (str(approved_pool), os.path.relpath(approved_pool, root)),
+                    'unauthorized reduced pool directory')
+            pool = approved_pool
+        audit = blind_input('run_config', 'pool_audit', root, cfg['pool_audit'], reader=reader)
         require(audit['split'] == split and audit['queries_sha256'] == generation['queries_sha256']
                 and audit['feature_sha256'] == cfg['feature_table']['sha256']
                 and audit['query_ids'] == [q['query_id'] for q in queries] and audit['excluded_ood_overlap'] == 0,
@@ -958,8 +972,8 @@ def blind_queries(m, root, split, physical_table=None):
         require(set(audit['files']) == {'pool_meta.parquet', 'pool_fp.npy', 'fp_bits.npy'}, 'incomplete reduced pool')
         for name, binding in audit['files'].items():
             require(binding['path'] == name, 'wrong reduced pool filename')
-            checked(pool, binding)
-        policy = frozen_module(POLICY, POLICY_SHA)
+            blind_input('pool_audit', name, pool, binding, 'check', reader=reader)
+        policy = blind_input('generation', 'policy', root, dict(path=str(POLICY), sha256=POLICY_SHA), 'module', reader=reader)
         original = {r['query_id']: policy.rank('alternate2_1', r) for r in source}
         sources = {}
         for r in source:
@@ -1404,12 +1418,16 @@ def prepare(path, out):
 
 def verified(path, receipt):
     m, v = manifest(path), read(receipt)
+    validate_verified(m, v, sha(path), sha(SOURCE))
+    return m, v
+
+
+def validate_verified(m, v, manifest_sha, code_sha):
     version = 'own_graph_verified_v2' if m['schema'] == 'own_graph_v3' else 'own_graph_verified_v1'
     require(v['schema'] == version and v.get('spectrum_contract') == m.get('spectrum_contract')
-            and v['manifest_sha256'] == sha(path)
-            and v['config'] == CONFIG and v['code_sha256'] == sha(SOURCE) and v['purpose'] == m['purpose'],
+            and v['manifest_sha256'] == manifest_sha
+            and v['config'] == CONFIG and v['code_sha256'] == code_sha and v['purpose'] == m['purpose'],
             'verified receipt differs from manifest/config/code')
-    return m, v
 
 
 def training_gate(path, receipt, approval, mode):
@@ -1648,10 +1666,14 @@ def rank_fixture(path, out, split='dev'):
 
 def last_checkpoint(verified_path, trained_path):
     tr = read(trained_path)
-    require(tr['schema'] == 'own_graph_trained_v1' and tr['config'] == CONFIG and tr['steps'] == CONFIG['steps']
-            and tr['checkpoint']['path'] == 'final.pt' and tr['verified_sha256'] == sha(verified_path),
-            'rank requires matching last-step training receipt')
+    validate_trained(tr, sha(verified_path))
     return checked(trained_path.parent, tr['checkpoint'])
+
+
+def validate_trained(tr, verified_sha):
+    require(tr['schema'] == 'own_graph_trained_v1' and tr['config'] == CONFIG and tr['steps'] == CONFIG['steps']
+            and tr['checkpoint']['path'] == 'final.pt' and tr['verified_sha256'] == verified_sha,
+            'rank requires matching last-step training receipt')
 
 
 def rank(path, verified_path, trained_path, split, out):
@@ -1712,9 +1734,10 @@ def centered_correlation(groups, comparator):
     return dict(rho=rho, structures=len(moments), **counts)
 
 
-def arm_metrics(records):
+def arm_metrics(records, stats=None):
     import numpy as np
-    stats = frozen_module(STATS, STATS_SHA)
+    if stats is None:
+        stats = frozen_module(STATS, STATS_SHA)
     vals = np.asarray([np.mean(records[group], axis=0) for group in sorted(records)])
     weights = stats.multinomial_weights(len(vals), 20000, np.random.default_rng(CONFIG['seed']))
     pairs = weights @ vals[:, :2] / len(vals)
@@ -1725,46 +1748,204 @@ def arm_metrics(records):
                 delta_ci95=list(stats.percentile_ci(pairs[:, 0] - pairs[:, 1], .05)))
 
 
-def development_release(path, m):
-    digest = sha(path)
-    pin = DEV_RELEASES.get((path.absolute(), digest))
-    require(pin is not None, 'missing independent development release')
-    release = json.loads(bound_bytes(*pin))
-    require(release['scope'] == 'dev' and release['manifest_sha256'] == digest
-            and release['query_sha256'] == m['queries']['dev']['sha256']
-            and release['allocation_sha256'] == m['allocation']['sha256'], 'development release scope mismatch')
-    approved = Path(release['labels']['path'])
-    require(approved.is_absolute() and approved.resolve() == approved, 'development release path is not canonical')
-    require(re.fullmatch('[a-f0-9]{64}', release['labels']['sha256']) is not None,
-            'invalid development release digest')
+def score_argument(raw):
+    path = Path(raw)
+    require(str(raw) == str(path), 'noncanonical score argument')
+    return canonical_path(path.absolute())
+
+
+def canonical_path(raw):
+    path = Path(raw)
+    require(path.is_absolute() and str(path) == str(raw) and '..' not in path.parts
+            and path.anchor == '/', 'noncanonical development release path')
+    return path
+
+
+@contextmanager
+def directory_fd(path):
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+    fd = os.open('/', flags)
+    try:
+        for name in canonical_path(path).parts[1:]:
+            child = os.open(name, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def snapshot_identity(st):
+    return [st.st_dev, st.st_ino, st.st_ctime_ns, st.st_size]
+
+
+def check_snapshot(entry):
+    path = canonical_path(entry['path'])
+    ident = entry['identity']
+    require(isinstance(ident, list) and len(ident) == 4 and all(type(i) is int for i in ident)
+            and re.fullmatch('[a-f0-9]{64}', entry['sha256']), 'invalid custody file identity')
+    return path
+
+
+def snapshot_bytes(entry, *, digest_only=False):
+    path = check_snapshot(entry)
+    with directory_fd(path.parent) as parent:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    with os.fdopen(fd, 'rb') as f:
+        st = os.fstat(fd)
+        require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and snapshot_identity(st) == entry['identity'],
+                f'SHA snapshot identity mismatch: {path}')
+        if digest_only:
+            digest = hashlib.file_digest(f, 'sha256').hexdigest()
+            data = None
+        else:
+            data = f.read()
+            digest = hashlib.sha256(data).hexdigest()
+        require(digest == entry['sha256'] and snapshot_identity(os.fstat(fd)) == entry['identity'],
+                f'SHA mismatch: {path}')
+        return data
+
+
+def module_from_bytes(path, data):
+    module = ModuleType(path.stem)
+    module.__file__ = str(path)
+    exec(compile(data, str(path), 'exec'), module.__dict__)
+    return module
+
+
+def blind_input(parent, role, root, binding, kind='json', qid=None, *, reader=None):
+    # The prepare/rank readers keep their path-based Arrow and streaming hash behavior.
+    if reader is None:
+        if kind == 'bound_json':
+            return json.loads(bound_bytes(root / binding['path'], binding['sha256']))
+        if kind == 'module':
+            return frozen_module(root / binding['path'], binding['sha256'])
+        path = checked(root, binding)
+        if kind in ('check', 'table'):
+            return path
+        if kind == 'lines':
+            return jsonlines(path)
+        return read(path)
+    return reader.load(parent, role, root, binding, kind, qid)
+
+
+class ScoreInputs:
+    def __init__(self, release, release_entry):
+        self.release = release
+        self.release_sha = release_entry['sha256']
+        self.entries = {}
+        self.used = set()
+        label = release['labels']
+        check_snapshot(label)
+        for entry in [release_entry, *release['prelabel']]:
+            check_snapshot(entry)
+            require(entry['path'] != label['path'] and entry['identity'][:2] != label['identity'][:2]
+                    and entry['sha256'] != label['sha256'], 'development release prelabel/label overlap')
+        for entry in release['prelabel']:
+            qid = entry['query_id']
+            key = entry['parent'], entry['role'], qid
+            require((qid is None or type(qid) is int) and key not in self.entries, 'duplicate or invalid role')
+            self.entries[key] = entry
+        record = canonical_path(release['open_record'])
+        require(record == Path(release_entry['path']).parent/'DEV_LABEL_OPEN.json'
+                and all(e['path'] != str(record) for e in [label, release_entry, *self.entries.values()]),
+                'invalid custody open record')
+
+    def entry(self, parent, role, qid=None):
+        key = parent, role, qid
+        require(key in self.entries, f'missing development release role: {key}')
+        return self.entries[key]
+
+    def load(self, parent, role, root, binding, kind='json', qid=None):
+        entry = self.entry(parent, role, qid)
+        path = Path(entry['path'])
+        require(binding['path'] == entry['wire'] and entry['wire'] in (str(path), os.path.relpath(path, root))
+                and binding['sha256'] == entry['sha256'], f'unauthorized development release pointer: {role}')
+        data = snapshot_bytes(entry, digest_only=kind == 'check')
+        self.used.add((parent, role, qid))
+        if kind == 'check':
+            return path
+        if kind == 'table':
+            return io.BytesIO(data)
+        if kind == 'lines':
+            return [json.loads(line) for line in io.BytesIO(data)]
+        if kind == 'module':
+            return module_from_bytes(path, data)
+        return json.loads(data)
+
+    def open_labels(self, evidence):
+        require(self.used == self.entries.keys(), 'unused development release roles')
+        doc = self.release
+        record = Path(doc['open_record'])
+        with directory_fd(record.parent) as parent:
+            st = os.fstat(parent)
+            require([st.st_dev, st.st_ino] == doc['open_directory_id'], 'custody directory changed')
+            fd = os.open(record.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+            with os.fdopen(fd, 'w') as f:
+                json.dump(dict(event='DEV_LABEL_OPEN', release_sha256=self.release_sha, **evidence), f)
+                f.write('\n')
+                f.flush()
+                os.fsync(fd)
+            os.fsync(parent)
+        return [json.loads(line) for line in io.BytesIO(snapshot_bytes(doc['labels']))]
+
+
+def development_release(path, blind):
+    digest, publication, receipt_sha = blind
+    pin = DEV_RELEASES.get((path, digest))
+    require(pin is not None and len(pin) == 3, 'missing independent v2 development release pin')
+    release_path, release_sha, identity = pin
+    anchor = dict(path=str(release_path), sha256=release_sha, identity=identity)
+    release = json.loads(snapshot_bytes(anchor))
+    require(release.get('schema') == 'own_graph_dev_release_v2' and release.get('scope') == 'dev'
+            and release['manifest_sha256'] == digest, 'invalid development release schema or scope')
+    reader = ScoreInputs(release, anchor)
+    def load(role, target, expected):
+        return reader.load('release', role, path.parent, dict(path=str(target), sha256=expected))
+    m = load('manifest', path, digest)
+    validate_manifest(m, load('publication', publication, receipt_sha), digest)
+    require(release['purpose'] == m['purpose'] and release['allocation_sha256'] == m['allocation']['sha256']
+            and release['query_sha256'] == m['queries']['dev']['sha256'], 'development release scope mismatch')
     if 'dev_labels' in m:
-        request = m['dev_labels']
-        require(path.parent.absolute()/request['path'] == approved and request['sha256'] == release['labels']['sha256'],
-                'development release target mismatch')
-    return approved, release['labels']['sha256']
+        label, request = release['labels'], m['dev_labels']
+        require(request['path'] == label['wire'] and label['wire'] in (label['path'], os.path.relpath(label['path'], path.parent))
+                and request['sha256'] == label['sha256'], 'development release target mismatch')
+    return m, reader
 
 
 def score(path, out, split):
     require(split == 'dev', 'score is development-only; lockedtest stays closed')
-    m = manifest(path)
-    label_path, label_sha = development_release(path, m)
-    r = read(out/'RANKED.json')
+    path, out = score_argument(path), score_argument(out)
+    blind = BLIND_RELEASES.get(path)
+    require(blind is not None, 'NO_GO: no independent blind preparation receipt for manifest')
+    m, reader = development_release(path, blind)
+    release = reader.release
+    require(str(out) == release['rank_run'], 'development release rank run mismatch')
+    manifest_sha, code_sha, label_sha = blind[0], release['code_sha256'], release['labels']['sha256']
+    reader.load('release', 'source', path.parent, dict(path=str(SOURCE), sha256=code_sha), 'check')
+    ranked_sha = reader.entry('release', 'ranked')['sha256']
+    r = reader.load('release', 'ranked', out, dict(path='RANKED.json', sha256=ranked_sha))
     require(r['schema'] == 'own_graph_ranked_v1' and r['purpose'] == m['purpose'] and r['split'] == split
-            and r['manifest_sha256'] == sha(path) and r['code_sha256'] == sha(SOURCE) and
+            and r['manifest_sha256'] == manifest_sha and r['code_sha256'] == code_sha and
             r['query_sha256'] == m['queries'][split]['sha256'], 'ranking is not frozen for this manifest')
     if m['purpose'] == 'production':
         require({'verified_receipt', 'trained_receipt', 'checkpoint_sha256'} <= r.keys(),
                 'missing production training receipts')
-        verified_path = checked(out, r['verified_receipt'])
-        _, v = verified(path, verified_path)
-        checkpoint = last_checkpoint(verified_path, checked(out, r['trained_receipt']))
-        require(sha(checkpoint) == r['checkpoint_sha256'], 'ranking checkpoint differs from training receipt')
-        cache = torch.load(checked(verified_path.parent, v['blind'][split]), weights_only=True, map_location='cpu')
+        v = reader.load('ranked', 'verified', out, r['verified_receipt'])
+        validate_verified(m, v, manifest_sha, code_sha)
+        tr = reader.load('ranked', 'trained', out, r['trained_receipt'])
+        validate_trained(tr, r['verified_receipt']['sha256'])
+        require(tr['checkpoint']['sha256'] == r['checkpoint_sha256'], 'ranking checkpoint differs from training receipt')
+        trained_dir = Path(reader.entry('ranked', 'trained')['path']).parent
+        reader.load('trained', 'checkpoint', trained_dir, tr['checkpoint'], 'check')
+        verified_dir = Path(reader.entry('ranked', 'verified')['path']).parent
+        buffer = reader.load('verified', 'blind.dev', verified_dir, v['blind'][split], 'table')
+        cache = torch.load(buffer, weights_only=True, map_location='cpu')
         sources = {q['query_id']: (q['row_ids'], q['row_sources']) for q in cache}
     else:
         require(r.get('fixture_seed') == CONFIG['seed'], 'missing fixture provenance')
-    records = jsonlines(checked(out, r['rankings']))
-    queries = blind_queries(m, path.parent, split)
+    records = reader.load('ranked', 'rankings', out, r['rankings'], 'lines')
+    queries = blind_queries(m, path.parent, split, reader=reader)
     require(len(records) == len(queries), 'candidate query count changed')
     by_id = {}
     for result, q in zip(records, queries):
@@ -1776,12 +1957,23 @@ def score(path, out, split):
             require(sources[q['query_id']] == (result['row_ids'], result['row_sources']),
                     'ranked physical sources differ from verified cache')
         by_id[q['query_id']] = q, result
-    components = {qid: comp for comp, qid, part in allocation_rows(path.parent, m).values() if part == 'dev'}
+    rows = reader.load('manifest', 'allocation', path.parent, m['allocation'], 'lines')
+    components = {qid: comp for comp, qid, part in allocation_rows(path.parent, m, rows=rows).values() if part == 'dev'}
     require(set(by_id) == set(components), 'development allocation differs from rankings')
-    if m['purpose'] == 'production':
-        write(verified_path.parent/'DEV_LABEL_OPEN.json', dict(manifest_sha256=sha(path),
-              ranked_sha256=sha(out/'RANKED.json'), labels_sha256=label_sha))
-    labels = [json.loads(line) for line in bound_bytes(label_path, label_sha).splitlines()]
+    comparators = {}
+    refs = m.get('dev_comparators', {})
+    for name in ('v80', 'x1full'):
+        comp = {}
+        if name in refs:
+            for row in reader.load('manifest', name, path.parent, refs[name], 'lines'):
+                qid = row['query_id']
+                require(qid in by_id and qid not in comp and set(row['scores']) <= set(by_id[qid][1]['baseline_keys']),
+                        'invalid reference candidate identities')
+                comp[qid] = row['scores']
+        comparators[name] = comp
+    stats = reader.load('release', 'stats', path.parent, dict(path=str(STATS), sha256=STATS_SHA), 'module')
+    labels = reader.open_labels(dict(manifest_sha256=manifest_sha, code_sha256=code_sha, ranked_sha256=ranked_sha,
+                                     rankings_sha256=r['rankings']['sha256'], labels_sha256=label_sha))
     require(len(labels) == len(queries) and {l['query_id'] for l in labels} == set(by_id), 'dev label ids mismatch')
     grouped = defaultdict(lambda: defaultdict(list))
     comparisons = defaultdict(list)
@@ -1799,20 +1991,10 @@ def score(path, out, split):
     if m['purpose'] == 'production':
         require({arm: len(groups) for arm, groups in grouped.items()} == {'ood': 128, 'control': 128},
                 'development label cohort differs from the approved release')
-    diagnostics = {}
-    refs = m.get('dev_comparators', {})
-    for name in ('v80', 'x1full'):
-        comp = {}
-        if name in refs:
-            for row in jsonlines(checked(path.parent, refs[name])):
-                qid = row['query_id']
-                require(qid in by_id and qid not in comp and set(row['scores']) <= set(by_id[qid][1]['baseline_keys']),
-                        'invalid reference candidate identities')
-                comp[qid] = row['scores']
-        diagnostics[name] = centered_correlation(comparisons, comp)
+    diagnostics = {name: centered_correlation(comparisons, comp) for name, comp in comparators.items()}
     return dict(split='dev', purpose=m['purpose'], queries=len(queries), rankings_sha256=r['rankings']['sha256'],
                 labels_sha256=label_sha, without_candidates=sum(not q['candidates'] for q in queries),
-                arms={arm: arm_metrics(rows) for arm, rows in grouped.items()}, correlations=diagnostics,
+                arms={arm: arm_metrics(rows, stats) for arm, rows in grouped.items()}, correlations=diagnostics,
                 correlation_gate=all(d['rho'] is not None and abs(d['rho']) <= .80 for d in diagnostics.values()),
                 independence='unverified')
 
@@ -1822,7 +2004,7 @@ def main(argv=None):
     sub = parser.add_subparsers(dest='action', required=True)
     for action in ('prepare', 'prepare-train', 'probe-train', 'train', 'rank', 'score'):
         p = sub.add_parser(action)
-        p.add_argument('--manifest', type=Path, required=True)
+        p.add_argument('--manifest', type=str if action == 'score' else Path, required=True)
         p.add_argument('--output', type=Path, required=True, help='new directory, or new JSON file for score')
         if action in ('train', 'probe-train'):
             p.add_argument('--verified', type=Path, required=True)
@@ -1836,7 +2018,7 @@ def main(argv=None):
         if action in ('rank', 'score'):
             p.add_argument('--split', choices=['dev', 'lockedtest', 'history'], required=True)
         if action == 'score':
-            p.add_argument('--ranked', type=Path, required=True)
+            p.add_argument('--ranked', required=True)
     args = parser.parse_args(argv)
     if args.action == 'prepare':
         prepare(args.manifest, args.output)
