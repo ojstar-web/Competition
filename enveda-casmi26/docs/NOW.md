@@ -2,7 +2,7 @@
 
 ## Current goal
 
-Current authorized task (2026-12-09): check 0531-base and build/push P1 variants; no local GPU work. Base submission 59577465 is PENDING (03:33 UTC). P1-v1/v2 are locally validated; P1-v1 push is blocked by network permissions, no new watcher. Evidence and continuation: `../records/task-inbox/casmi26-p1-push/REPORT.md`.
+Current task (2026-12-09 04:03 UTC): P3 v1 pushed; P2a push rejected by Kaggle batch-session limit (both CLI exit 0). Both new watchers exited on kernels.get denial; no live auto-submit continuation. Base 59577465 last PENDING; P1 last readable RUNNING, latest query denied (exit 1). Effects unverified. Evidence/recovery: `../records/task-inbox/casmi26-p2a-p3-push/REPORT.md`.
 
 ## 2026-12-09 reproduction
 

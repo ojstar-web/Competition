@@ -1,5 +1,11 @@
 # Project Error Prevention
 
+## 2026-12-09: Check JSON types before package mutation
+
+- **Observed/root cause:** first P3 build compared actual JSON boolean `is_private` against string `'true'`; exit 1 after creating its own empty directory, before writing notebook/metadata or scientific calls.
+- **Repair:** use `is True`; validate first, then create package. Removed only this newly-created empty directory with `rmdir` (exit 0). Build, 53-check synthetic verification, and independent delivery review exited 0. No push or model inference occurred.
+- **Evidence:** `../records/task-inbox/casmi26-p2-p3-build/events.jsonl`, `p3-build.log`, `p3-build-fixed.log`, `p3-verify.log`, `delivery-review.log`. Read actual producer types before defining validators.
+
 ## 2026-11-26: Verify comparable submission rows before Top-25 statistics
 
 - **Observed:** the first v7 difference audit stopped at its 25-candidate assertion for the public477 reproduction CSV; no audit report was written by that attempt.
@@ -13,6 +19,8 @@
 - **Repair and evidence:** the probe now indexes the documented key and score positions (`item[0]`, `item[1]`); `.venv/bin/python src/glacier_margin_probe.py confirm` exited 0 and wrote `outputs/glacier_margin_20261119_01/confirm.json`. Inspect one actual producer row before coding a new consumer of frozen candidate records.
 
 ## 2026-11-19: Use the repository Python for S1 scoring probes
+
+- **2026-12-09 recurrence:** local P3 dependency discovery used AI Python and failed importing pyarrow (exit 1, before scientific work); project `.venv` supplied pandas/RDKit/pyarrow without installation. Subsequent `build_p3.py`, `verify_p3.py`, `review_delivery.py` exited 0. Exact observed probe and correction evidence: `../records/task-inbox/casmi26-p2-p3-build/failure_notes.md` and `events.jsonl`. Keep registered Kaggle CLI environment separate from project offline test environment.
 
 - **Observed:** a new precursor-window probe stopped before reading or scoring data when launched with the other competition's Python: first `pyarrow` was missing, then a dependency path supplied PyArrow but its RDKit version failed the official `2026.03.3` check. Neither attempt produced a scientific result.
 - **Cause and impact:** the launcher used `/home/yuanyn/jyx/Competition/AI/.venv/bin/python` instead of this repository's registered `.venv/bin/python`.
@@ -106,3 +114,13 @@
 - 防复发：后台任务判断须交叉核对 PID/start_ticks/boot_id/命令行、非阻塞锁和连续新鲜心跳；证据矛盾时先定位，不凭 PID 查询结果启动第二个控制器。
 - 验证：`records/task-inbox/casmi26-pull-0531/evidence/delivery-check-1.log`，执行 `AI/.venv/bin/python records/task-inbox/casmi26-pull-0531/verify_delivery.py`（经 run.py 留证），退出 0；身份和心跳在 `delivery_verification.json`。本条不宣称远端推理或评分成功。
 
+
+## 2026-12-09：Kaggle push 的退出码与后台状态须分别验收
+
+观察：P2a push CLI 退出 0，正文却为 `Maximum batch GPU session count of 2 reached`；P3 正文确认 v1 成功。启动门因 P2a 缺成功响应退出 1，未派发。拆分启动后两个 watcher 的首个 status 均以 `kernels.get` 拒绝退出 1；P3 相同命令复核仍退出 1，不带版本路径也拒绝。此前 P1 status 成功不足以证明稍后仍有权限；远端拒绝的底层原因未确定，不能解释为凭据失效或 slug 错误。
+
+影响与防复发：两个 watcher 都已退出，不能凭 Popen 的 PID 声称接管成功。最终同时核对 /proc 不存在、锁已释放、blocked 心跳与异常记录；未产生提交 intent，未重发 push。P2a 容量条件未满足时保持未完成；P3 成功推送保留，不重推。状态恢复后先重新核验权限、远端版本及提交身份，再接续。
+
+本轮脚本问题：repair.py 的说明写入变量 T 未定义导致退出 1；之前两项代码修改已落盘，没有模型调用或派发。修正 T 为 TASK 并单独补齐说明，未重放变更。启动失败不自动等于未产生副作用，须按日志逐项核实。
+
+证据：`records/task-inbox/casmi26-p2a-p3-push/events.jsonl`、两个子目录的 `events.jsonl`、`watch_failure.json`；`final_review.py` 退出 0，仅证明失败状态、锁释放、包 SHA 未改及提交 -k 为 owner/slug，不证明任务验收。完整报告见该任务 `REPORT.md`。
