@@ -2,7 +2,13 @@
 
 ## Current goal
 
-Develop and train CASMI 2026 methods locally, using public evidence and structure-aware validation to explore ranking, candidate coverage, and ensembles. Kaggle publication is outside the present local work.
+Current authorized task (2026-12-09): reproduce public 0.531 notebook as private `okkojbjj/casmi26-dec09-0531-base` v1 and await automatic kernel submission. Local research remains separate; no new local GPU work is authorized by this task.
+
+## 2026-12-09 reproduction
+
+- Pull and private v1 push succeeded (exit 0); notebook SHA is unchanged from upstream. Detailed mechanism and evidence commands: `DIFF_SUMMARY.md`.
+- Official historical submissions confirm native-tail and v66ag at 0.517; the older 0.477 statement below is historical. Author's 0.531 has not been independently reproduced here.
+- Background controller and evidence: `../records/task-inbox/casmi26-pull-0531/REPORT.md`; mutable status is `watch_state.json` there. At handoff it is waiting for remote commit; score and hidden-run swap count remain unverified. Do not start another watcher or resend submission without inspecting its lock, identity, intent and official records. Submission `-k` must be owner/slug, with version separately `-v 1`.
 
 ## Established facts
 

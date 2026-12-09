@@ -99,3 +99,10 @@
 
 - **Observed:** four final feature shards started together; shard 1 was killed with exit code 137 while the other three kept writing per-query features. During startup, available memory fell to about 6 GiB and swap usage rose. No final score was produced. Kernel logs were inaccessible, so the precise killer is unconfirmed.
 - **Impact and action:** each shard independently loads the 2.54-million-spectrum reference and compiles the O4 functions. Keep completed atomic query files, let the surviving shards finish, then resume shard 1 alone; do not treat a worker PID as evidence that all shards were admitted safely. The failure and resume are recorded in `outputs/v7_plan_20261126_01/features_final_shard1.log` and the final feature file count.
+# 2026-12-09：后台监控存活判断
+
+- 观察：一次独立 `/proc/<pid>`/`ps` 查询未见 watcher，初步误判退出；随后独占锁仍被持有、同一 PID 的状态持续按分钟刷新，并在交付检查中再次可见该进程。没有重启、没有重复提交，也没有科学计算失败。
+- 原因边界：已证实错误是把单次进程不可见当作死亡充分证据；本轮未证明操作系统层面不可见的原因，不推断为 namespace 或容器问题。
+- 防复发：后台任务判断须交叉核对 PID/start_ticks/boot_id/命令行、非阻塞锁和连续新鲜心跳；证据矛盾时先定位，不凭 PID 查询结果启动第二个控制器。
+- 验证：`records/task-inbox/casmi26-pull-0531/evidence/delivery-check-1.log`，执行 `AI/.venv/bin/python records/task-inbox/casmi26-pull-0531/verify_delivery.py`（经 run.py 留证），退出 0；身份和心跳在 `delivery_verification.json`。本条不宣称远端推理或评分成功。
+
