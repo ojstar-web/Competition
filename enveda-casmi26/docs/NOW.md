@@ -2,13 +2,13 @@
 
 ## Current goal
 
-Current authorized task (2026-12-09): reproduce public 0.531 notebook as private `okkojbjj/casmi26-dec09-0531-base` v1 and await automatic kernel submission. Local research remains separate; no new local GPU work is authorized by this task.
+Current authorized task (2026-12-09): check 0531-base and build/push P1 variants; no local GPU work. Base submission 59577465 is PENDING (03:33 UTC). P1-v1/v2 are locally validated; P1-v1 push is blocked by network permissions, no new watcher. Evidence and continuation: `../records/task-inbox/casmi26-p1-push/REPORT.md`.
 
 ## 2026-12-09 reproduction
 
 - Pull and private v1 push succeeded (exit 0); notebook SHA is unchanged from upstream. Detailed mechanism and evidence commands: `DIFF_SUMMARY.md`.
 - Official historical submissions confirm native-tail and v66ag at 0.517; the older 0.477 statement below is historical. Author's 0.531 has not been independently reproduced here.
-- Background controller and evidence: `../records/task-inbox/casmi26-pull-0531/REPORT.md`; mutable status is `watch_state.json` there. At handoff it is waiting for remote commit; score and hidden-run swap count remain unverified. Do not start another watcher or resend submission without inspecting its lock, identity, intent and official records. Submission `-k` must be owner/slug, with version separately `-v 1`.
+- Background controller and evidence: `../records/task-inbox/casmi26-pull-0531/REPORT.md`; mutable status is `watch_state.json` there. Base kernel completed and was submitted; score and hidden-run swap count remain unverified. Do not start another watcher or resend submission without inspecting its lock, identity, intent and official records. Submission `-k` must be owner/slug, with version separately `-v 1`.
 
 ## Established facts
 
