@@ -2,7 +2,9 @@
 
 ## Current goal
 
-Current task (2026-12-09 04:03 UTC): P3 v1 pushed; P2a push rejected by Kaggle batch-session limit (both CLI exit 0). Both new watchers exited on kernels.get denial; no live auto-submit continuation. Base 59577465 last PENDING; P1 last readable RUNNING, latest query denied (exit 1). Effects unverified. Evidence/recovery: `../records/task-inbox/casmi26-p2a-p3-push/REPORT.md`.
+Current task (2026-12-10): E1/E2/E3 built from P3; offline checks 45/47/46 passed. E1/E2 v1 pushed concurrently (-t 32400, both exit 0 and success body). Independent watchers PID 360386/360387 alive and locked, first owner/slug status exit 0, both RUNNING at 01:36 UTC. Official submission/score still pending; mutable state is `../records/task-inbox/casmi26-e123-build-push/e{1,2}/watch_state.json`. E3 unpushed, guard-only: P3 already rank2/any-engine, so requested further coverage widening remains unfulfilled. Authoritative evidence and continuation: `../records/task-inbox/casmi26-e123-build-push/REPORT.md` and `NOW.md`. Check live identity, lock, intent and official records before any restart/re-submit.
+
+Previous task (2026-12-09): P3 v1 pushed; P2a push rejected by batch-session limit. Both prior watchers exited on kernels.get denial. Historical evidence: `../records/task-inbox/casmi26-p2a-p3-push/REPORT.md`.
 
 ## 2026-12-09 reproduction
 

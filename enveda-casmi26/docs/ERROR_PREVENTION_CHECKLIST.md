@@ -1,5 +1,12 @@
 # Project Error Prevention
 
+## 2026-12-10: Preserve notebook source representation and avoid stdlib shadowing
+
+- First E123 build exited 1 before package/scientific work: local `inspect.py` shadowed Python inspect during NumPy import. Renamed to `inspect_p3.py`; no dependency change.
+- Second build exited 1 at raw-byte restoration: actual cell source was str, but the setter converted it to a list. Only an unpushed E1 draft existed. Preserve the original str/list type; retain invalid draft under the task's `failed_build/`.
+- Final command `EnvedaCASMI2026/.venv/bin/python records/task-inbox/casmi26-e123-build-push/build_verify.py` exited 0: E1 restored bytes match P3; E1/E2/E3 45/47/46 checks passed. Full failure/success commands and logs: `../records/task-inbox/casmi26-e123-build-push/events.jsonl` and `evidence/build-verify*.log`.
+- P3 native-tail actually already starts at rank 2 and accepts any one supporting engine. Inspect the real source before applying a requested relaxation; E3 is a 10% cap candidate, with further coverage widening explicitly unfulfilled. A documentation patch also failed on an assumed header; reading the actual header resolved it without partial writes.
+
 ## 2026-12-09: Check JSON types before package mutation
 
 - **Observed/root cause:** first P3 build compared actual JSON boolean `is_private` against string `'true'`; exit 1 after creating its own empty directory, before writing notebook/metadata or scientific calls.
