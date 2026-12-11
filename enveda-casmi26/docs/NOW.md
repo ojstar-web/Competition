@@ -3,10 +3,12 @@
 ## 2026-12-11 Kaggle status
 
 - 官方记录查询（Net-4090D 项目既有 Kaggle CLI）确认最高公开 MRR@25 为 **0.532**。P3（59584323）、E1（59630771）、E2（59630763）均 COMPLETE 并列。公开排名当时第 339 / 7,265，榜首 0.591。截止北京时间 2026-12-15 07:59（UTC 12-14 23:59）。
-- 12 月 3 日授权批次已用 5/5。Snapshot 59264104 为 0.510，V66AG 59266698 和 native-tail 59280937 均为 0.517。Restore-tail v1 通过 400 行及哈希校验，公开运行覆盖 12 个真实预测、388 个占位行，12 个真实列表尾部变动且首位全保留。12-11 15:58 北京时间正式提交 59692829，当前 PENDING。收据和校验记录见 `../records/task-inbox/casmi-five-execute-20261203/{submitted,verified}-casmi26-dec03-restore-tail.json`。
-- Consensus-ICEGL v1 同一云端产物通过补验：用 `effective_query_spectra.parquet` 的 41 条谱图核对 12 个分子，绑定尾段输入、有限分数、日志及最终 CSV。ICE 和 GL 各 11 个分子具有有限分数。原固定 H1N1 helper 在提交前再次通过。12-11 16:03 北京时间正式提交 59693092，当前 PENDING。实际云端 slug `okkojbjj/casmi26-v66ag-formula-consensus-guarded-icegl`，收据及验收见同任务目录内 `{submitted,verified}-casmi26-dec03-consensus-icegl.json`。原验收拦截保留用于追溯。
+- 12 月 3 日授权批次已用 5/5。Snapshot 59264104 为 0.510，V66AG 59266698 和 native-tail 59280937 均为 0.517。Restore-tail v1 通过 400 行及哈希校验，公开运行覆盖 12 个真实预测、388 个占位行，12 个真实列表尾部变动且首位全保留。12-11 15:58 北京时间正式提交 59692829，最近查询 PENDING。收据和校验记录见 `../records/task-inbox/casmi-five-execute-20261203/{submitted,verified}-casmi26-dec03-restore-tail.json`。
+- Consensus-ICEGL v1 同一云端产物通过补验：用 `effective_query_spectra.parquet` 的 41 条谱图核对 12 个分子，绑定尾段输入、有限分数、日志及最终 CSV。ICE 和 GL 各 11 个分子具有有限分数。原固定 H1N1 helper 在提交前再次通过。12-11 16:03 北京时间正式提交 59693092，最近查询 PENDING。实际云端 slug `okkojbjj/casmi26-v66ag-formula-consensus-guarded-icegl`，收据及验收见同任务目录内 `{submitted,verified}-casmi26-dec03-consensus-icegl.json`。原验收拦截保留用于追溯。
 - E1/E2 watcher 已退出，官方评分已完成。E3 待命，原方案里的放宽条件在 P3 已存在，当前包只新增 10% 覆盖上限。12 月 3 日旧协调器已退出，当前无接续写入进程。未改最终评审版本选择。
 - 最新公开代码对照：cosmorin 的 0.532 分支使用 12 模型给第 2–25 位重新排序，和本项目 P3 的 native-tail 是不同途径。需要新增 dataset `cosmorin/casmi26-neon-3neural-scorers`。公开源码核对，未在本账号提交或评分。
+
+最近官方复核为北京时间 2026-12-11 17:36。账户最高已评分为 0.532（59630771、59630763、59584323）。
 
 ## 2026-12-10 and earlier
 
