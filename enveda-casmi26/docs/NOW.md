@@ -1,5 +1,11 @@
 # Current State
 
+## 2026-12-11 UTC 日多加合物补充提交
+
+- 北京时间 2026-12-12 02:01，Kaggle 正式收录 `59713346`，`okkojbjj/casmi26-dec11-p3-neon-multiadduct/1`，状态 `SubmissionStatus.PENDING`。在八模型尾部融合后，只有多个实测加合物共同判定首位分子式与质量不符，且后续候选对所有观测质量误差 ≤3 ppm，才替换第一位。
+- 各 255 个分子的确认集和复核集配对 ΔMRR@25 分别 +0.005882 和 +0.001961。合计 4 个第 2 位升到第 1 位、0 个真候选掉名次；Top-1 变化 6 / 2，候选集相同。代表案例的首位质量误差 9.97 / 8.71 ppm，候选新首位 0.57 / 0.68 ppm。
+- 400 ID 公共 CSV、H1N1 实际输入和尾段日志、质量补救前后 SHA 及公开 12 个受保护分子见 `outputs/rollover_20261211_01/mass_cloud_v1/verified_commit.json`。提交收据见 `outputs/rollover_20261211_01/mass_submission_receipt.json`。
+
 ## 2026-12-11 UTC 日额度追加提交
 
 - 北京时间 2026-12-12 00:23，Kaggle 正式收录 `59709858`，`okkojbjj/casmi26-dec11-p3-neon-eight/1`，状态 `SubmissionStatus.PENDING`。在 P3 0.532 完整输出后加入八个独立模型的混合标准化与倒数名次融合，锁住首位，并保护直接谱库和 C2 已改行。
