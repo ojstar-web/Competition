@@ -1,6 +1,14 @@
 # Current State
 
-## Current goal
+## 2026-12-11 Kaggle status
+
+- 官方记录查询（Net-4090D 项目既有 Kaggle CLI）确认最高公开 MRR@25 为 **0.532**。P3（59584323）、E1（59630771）、E2（59630763）均 COMPLETE 并列。公开排名当时第 339 / 7,265，榜首 0.591。截止北京时间 2026-12-15 07:59（UTC 12-14 23:59）。
+- 12 月 3 日授权批次已用 5/5。Snapshot 59264104 为 0.510，V66AG 59266698 和 native-tail 59280937 均为 0.517。Restore-tail v1 通过 400 行及哈希校验，公开运行覆盖 12 个真实预测、388 个占位行，12 个真实列表尾部变动且首位全保留。12-11 15:58 北京时间正式提交 59692829，当前 PENDING。收据和校验记录见 `../records/task-inbox/casmi-five-execute-20261203/{submitted,verified}-casmi26-dec03-restore-tail.json`。
+- Consensus-ICEGL v1 同一云端产物通过补验：用 `effective_query_spectra.parquet` 的 41 条谱图核对 12 个分子，绑定尾段输入、有限分数、日志及最终 CSV。ICE 和 GL 各 11 个分子具有有限分数。原固定 H1N1 helper 在提交前再次通过。12-11 16:03 北京时间正式提交 59693092，当前 PENDING。实际云端 slug `okkojbjj/casmi26-v66ag-formula-consensus-guarded-icegl`，收据及验收见同任务目录内 `{submitted,verified}-casmi26-dec03-consensus-icegl.json`。原验收拦截保留用于追溯。
+- E1/E2 watcher 已退出，官方评分已完成。E3 待命，原方案里的放宽条件在 P3 已存在，当前包只新增 10% 覆盖上限。12 月 3 日旧协调器已退出，当前无接续写入进程。未改最终评审版本选择。
+- 最新公开代码对照：cosmorin 的 0.532 分支使用 12 模型给第 2–25 位重新排序，和本项目 P3 的 native-tail 是不同途径。需要新增 dataset `cosmorin/casmi26-neon-3neural-scorers`。公开源码核对，未在本账号提交或评分。
+
+## 2026-12-10 and earlier
 
 Current task (2026-12-10): E1/E2/E3 built from P3; offline checks 45/47/46 passed. E1/E2 v1 pushed concurrently (-t 32400, both exit 0 and success body). Independent watchers PID 360386/360387 alive and locked, first owner/slug status exit 0, both RUNNING at 01:36 UTC. Official submission/score still pending; mutable state is `../records/task-inbox/casmi26-e123-build-push/e{1,2}/watch_state.json`. E3 unpushed, guard-only: P3 already rank2/any-engine, so requested further coverage widening remains unfulfilled. Authoritative evidence and continuation: `../records/task-inbox/casmi26-e123-build-push/REPORT.md` and `NOW.md`. Check live identity, lock, intent and official records before any restart/re-submit.
 
@@ -20,7 +28,7 @@ Previous task (2026-12-09): P3 v1 pushed; P2a push rejected by batch-session lim
 - V7 task two completed masked `lv/ap` and 27D features for 1,030 train, 256 confirm, and 257 final queries. The training cohort has zero identity overlap with all 2,048 evaluation groups; the combined reference mask excludes 27,931 train/evaluation spectra, and the evaluation mask excludes 18,772 evaluation spectra. Two mode-selected HistGBM models were trained on 23,478 candidate rows. See `outputs/v7_plan_20261126_01/STATUS.md` and `ranker_training_report.json`.
 - V7 confirm selected a frozen FPNet-plus-centered-ranker-logit score and recalibrated dual gate. The single final run scored Overall MRR@25 0.542291→0.584413 (paired 95% CI for delta [+0.019625,+0.065927]), Control 0.945668, OOD 0.223158, meeting the stated gates. Final coverage is 0.738281; OOD delta CI crosses zero. This final partition was seen in earlier project experiments, so it is not a project-wide untouched blind set. See `outputs/v7_plan_20261126_01/final_evaluation.json` and `frozen_recipe.json`.
 
-- Best recorded public leaderboard score is 0.477 (submission 58027349); older 0.333 status is stale. See `outputs/public_highscore_research_20261109_01/DECISION.md`.
+- Historical public leaderboard reference was 0.477 (submission 58027349); the current best is listed above. See `outputs/public_highscore_research_20261109_01/DECISION.md`.
 - The published V17 `rank_train.npz` has 142,762 candidate rows, 31 features and 1,638 query groups across 819 paired mode IDs. Its group IDs have not been independently mapped to molecular structures.
 - The independent fold1 simulated missing-pool test supported a pool-top20 plus PubChem-top5 rescue, but the 50/50 simulated mixture cannot predict hidden-set class prevalence or public score. See `outputs/fold1_ood_retrieval_20261110_01/CONFIRM_GATE.json`.
 - Fixed-candidate fold1 replay selected 1:1 pool/PubChem alternation on 32 pilot structure groups. On independent 128 OOD +128 control groups, OOD MRR@25 rose 0.029606→0.171204 versus 20+5 while control fell 0.826293→0.799618. A score-gap gate gave 0.148221 OOD and 0.814373 control, but its design followed inspection of that same confirm set; those gate figures are exploratory. Break-even simulated OOD proportions versus 20+5 are 15.85% and 9.13%, respectively; hidden prevalence is unknown. See `outputs/candidate_fusion_20261119_01/{report,adaptive_report}.json`; do not deploy either from an artificial mixture alone.
