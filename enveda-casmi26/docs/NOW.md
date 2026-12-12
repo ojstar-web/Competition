@@ -11,6 +11,8 @@
 - 输入预检将平台归为 Orbitrap 587 条和 QTOF 57 条。保留已知百分比和电压单位，不把它们换算成 eV。峰强来源是 MassBank 强度列，未证实等同于仪器原始计数。该面板没有 timsTOF 谱。
 - 北京时间 2026-12-12 11:46，用户授权一次诊断盲测，成绩不作为提交依据。私有匿名输入 okkojbjj/casmi26-p3-dec12-diagnostic-input v1 已完成，下载复核了 test.parquet 和样例的原字节。私有原版 P3 诊断运行 okkojbjj/casmi26-p3-dec12-diagnostic-baseline v1 已推送。DreaMS 权重已在 Net CPU 通过合成谱前向，将在 P3 完成后对同一批输入评分，预测封存后再由独立评分入口读真值。本轮尚无竞赛提交。
 - 北京时间 2026-12-12 12:18，原版 P3 诊断 v1 在推理前触发 E004 赛事路径断言。根因是原版按文件名查找 test.parquet，且第一次匿名载体也用了该名字。改名后的私有匿名载体 v2 已完成，回读谱图与占位样例的哈希保持一致。相同 P3 原件与诊断协议已作为诊断 Notebook v2 重启。无预测、无真值开启、无竞赛提交。
+- 北京时间 2026-12-12 13:32，扩查替代严格面板来源。GNPS 3-羟基酰胺库 724 条谱、414 个有效结构，414 个全部落在官方训练集中。COMET 的混合采集小分库尚无法逐谱绑定独立真值和训练排重。证据归档在 source_metadata/strict_source_scout/SOURCE_SCREEN.md，冻结的 116 个诊断分子和协议保持原样。
+- 北京时间 2026-12-12 13:42，核对三套 P3 分子打分器的发布配置。V80、bgunshui v2 和 Ishan x1full 均仅登记官方训练表、无外部谱路径。V80 的实际归档数据审计进一步绑定了官方训练表原始 SHA。DreaMS 骨干与作者发布权重逐字节一致。V17 原查询身份、GeMS 预训练分子身份及若干 jnliang 权重训练队列仍缺完整核验。证据见 source_metadata/supervised_pins/p3_learned/LEARNED_SOURCE_RECEIPT.json。
 
 ## 2026-12-12 P3 榜外候选核查
 
